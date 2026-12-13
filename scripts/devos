@@ -1,0 +1,567 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Resolve o diretório real do herdr-dev-os mesmo quando chamado via symlink em ~/.local/bin
+SOURCE="${BASH_SOURCE[0]}"
+while [[ -L "$SOURCE" ]]; do
+  DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+  SOURCE="$(readlink "$SOURCE")"
+  [[ "$SOURCE" != /* ]] && SOURCE="$DIR/$SOURCE"
+done
+DEVOS_HOME="$(cd -P "$(dirname "$SOURCE")/.." && pwd)"
+AGENTS_DIR="${DEVOS_HOME}/agents"
+
+usage() {
+  cat <<EOF
+devos — Orquestrador semi-automático entre Plane e Herdr (herdr-dev-os)
+
+Comandos:
+  devos manager [--repo <PATH>] [--attach]       Abre/foca o agente gerente numa aba do Herdr (ou --attach no terminal atual)
+  devos run <ISSUE-ID> [opções]                  Lê o estado do card no Plane e sobe o agente correspondente
+    --role <nome>                                Força um agente específico de agents/<nome>.yaml
+    --repo <PATH>                                Caminho do repositório alvo (padrão: diretório atual)
+    --attach                                     Conecta no terminal do agente logo após subir
+    --no-pane                                    Não abre pane dividido no Herdr GUI (apenas background)
+  devos watch                                    Abre em panes divididos no Herdr todos os agentes ativos sem pane
+  devos agents <ls|reload>                       Lista os agentes YAML configurados ou recompila pro Herdr
+  devos wait <terminal> [--timeout S]            Aguarda um terminal no Herdr concluir o turno atual (compatível com TUI sem OSC 7501)
+  devos memory <status|search|setup>             Consulta e gerencia a memória persistente (ai-memory)
+  devos board [PROJECT]                          Lista cards do projeto no Plane
+  devos plane <up|down|status|logs|sync-agents>  Gerencia o Plane e provisiona usuários dos agentes
+EOF
+  exit 1
+}
+
+read_devos_toml() {
+  local repo_dir="$1"
+  local key="$2"
+  local toml="${repo_dir}/.devos.toml"
+  [[ ! -f "$toml" ]] && return 0
+  python3 - "$toml" "$key" <<'PY'
+import sys, tomllib
+path, key = sys.argv[1], sys.argv[2]
+with open(path, "rb") as f:
+    data = tomllib.load(f)
+cur = data
+for part in key.split("."):
+    cur = cur.get(part, "") if isinstance(cur, dict) else ""
+print(cur if isinstance(cur, str) else "")
+PY
+}
+
+resolve_agent_from_yaml() {
+  local mode="$1"      # "by-state" ou "by-name"
+  local query="$2"
+  python3 - "${AGENTS_DIR}" "${mode}" "${query}" <<'PY'
+import glob, os, sys, yaml
+
+agents_dir, mode, query = sys.argv[1:4]
+q_lower = query.strip().lower()
+
+yaml_files = sorted(
+    glob.glob(os.path.join(agents_dir, "*.yaml"))
+    + glob.glob(os.path.join(agents_dir, "*.yml"))
+)
+
+for path in yaml_files:
+    with open(path, "r", encoding="utf-8") as f:
+        cfg = yaml.safe_load(f)
+    if not isinstance(cfg, dict) or not cfg.get("enabled", True):
+        continue
+
+    name = str(cfg.get("name") or os.path.splitext(os.path.basename(path))[0]).strip()
+    ws_mode = str((cfg.get("workspace") or {}).get("mode", "repo")).strip()
+
+    if mode == "by-name" and name.lower() == q_lower:
+        print(f"{name}\t{ws_mode}")
+        sys.exit(0)
+
+    if mode == "by-state":
+        triggers = (cfg.get("plane") or {}).get("triggers") or []
+        for t in triggers:
+            if str(t).strip().lower() == q_lower:
+                print(f"{name}\t{ws_mode}")
+                sys.exit(0)
+
+sys.exit(1)
+PY
+}
+
+herdr_attach_pane() {
+  local target_name="$1"
+  local mode="${2:-auto}"    # tab | auto | right | down
+  command -v herdr-app >/dev/null 2>&1 || return 0
+  herdr-app status >/dev/null 2>&1 || return 0
+
+  python3 - "${target_name}" "${mode}" <<'PY'
+import json, subprocess, sys
+
+target_name, mode = sys.argv[1], sys.argv[2]
+
+def run_json(cmd):
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode != 0:
+        return None
+    try:
+        return json.loads(r.stdout)
+    except Exception:
+        return None
+
+info = run_json(["hc", "get", target_name, "--json"])
+if not info or info.get("state") != "live":
+    sys.exit(0)
+term_id = info.get("address") or target_name
+
+layout = run_json(["herdr-app", "ls"])
+if not layout:
+    sys.exit(0)
+
+# Mapeia terminais já visíveis em panes e encontra a aba do manager (se existir)
+pane_terms = set()
+manager_tab_terms = []
+for sp in layout.get("spaces") or []:
+    for tab in sp.get("tabs") or []:
+        tlist = tab.get("terminals") or []
+        names = [(t.get("terminal"), t.get("name") or "") for t in tlist]
+        for tid, _ in names:
+            if tid:
+                pane_terms.add(tid)
+        if any(n.startswith("manager-") for _, n in names):
+            manager_tab_terms = [tid for tid, _ in names if tid]
+
+if term_id in pane_terms:
+    if mode == "tab":
+        subprocess.run(["herdr-app", "do", "agent.focus", "--terminal", term_id], capture_output=True)
+    sys.exit(0)
+
+if mode == "tab":
+    subprocess.run(["herdr-app", "do", "terminal.keep", "--terminal", term_id, "--place", "tab"], capture_output=True)
+    subprocess.run(["herdr-app", "do", "agent.focus", "--terminal", term_id], capture_output=True)
+    sys.exit(0)
+
+# Modo worker (auto/right/down): divide o painel ao lado do manager (se aberto)
+if manager_tab_terms:
+    if len(manager_tab_terms) == 1:
+        anchor = manager_tab_terms[0]
+        place = "right" if mode == "auto" else mode
+    else:
+        anchor = manager_tab_terms[-1]
+        place = "down" if mode == "auto" else mode
+    subprocess.run(["herdr-app", "do", "agent.focus", "--terminal", anchor], capture_output=True)
+    subprocess.run(["herdr-app", "do", "terminal.keep", "--terminal", term_id, "--place", place], capture_output=True)
+    # Devolve o foco ao manager para o usuário continuar digitando sem interrupção
+    subprocess.run(["herdr-app", "do", "agent.focus", "--terminal", manager_tab_terms[0]], capture_output=True)
+else:
+    place = "right" if mode == "auto" else mode
+    subprocess.run(["herdr-app", "do", "terminal.keep", "--terminal", term_id, "--place", place], capture_output=True)
+PY
+}
+
+[[ $# -lt 1 ]] && usage
+SUBCMD="$1"
+shift
+
+case "${SUBCMD}" in
+  plane)
+    ACTION="${1:-status}"
+    shift || true
+    case "${ACTION}" in
+      up)     docker compose -f "${DEVOS_HOME}/plane/docker-compose.yml" --env-file "${DEVOS_HOME}/plane/.env" up -d "$@" ;;
+      down)   docker compose -f "${DEVOS_HOME}/plane/docker-compose.yml" --env-file "${DEVOS_HOME}/plane/.env" down "$@" ;;
+      status) docker compose -f "${DEVOS_HOME}/plane/docker-compose.yml" --env-file "${DEVOS_HOME}/plane/.env" ps "$@" ;;
+      logs)        docker compose -f "${DEVOS_HOME}/plane/docker-compose.yml" --env-file "${DEVOS_HOME}/plane/.env" logs -f --tail=100 "$@" ;;
+      sync-agents) "${DEVOS_HOME}/scripts/plane-provision-agents.sh" "$@" ;;
+      *)           echo "Uso: devos plane <up|down|status|logs|sync-agents>" >&2; exit 1 ;;
+    esac
+    ;;
+
+  agents)
+    ACTION="${1:-ls}"
+    case "${ACTION}" in
+      ls)
+        python3 - "${AGENTS_DIR}" "${DEVOS_HOME}/secrets/plane-tokens" <<'PY'
+import glob, os, sys, yaml
+
+agents_dir, tokens_dir = sys.argv[1], sys.argv[2]
+yaml_files = sorted(
+    glob.glob(os.path.join(agents_dir, "*.yaml"))
+    + glob.glob(os.path.join(agents_dir, "*.yml"))
+)
+
+print(f"{'AGENTE':<14} {'ATIVO':<6} {'MODELO':<23} {'WS':<9} {'PLANE USER':<28} {'GATILHOS PLANE'}")
+print("-" * 112)
+for path in yaml_files:
+    with open(path, "r", encoding="utf-8") as f:
+        cfg = yaml.safe_load(f)
+    if not isinstance(cfg, dict):
+        continue
+    name = str(cfg.get("name") or os.path.splitext(os.path.basename(path))[0])
+    enabled = "sim" if cfg.get("enabled", True) else "não"
+    model = str((cfg.get("runner") or {}).get("model") or "(default)")
+    ws = str((cfg.get("workspace") or {}).get("mode", "repo"))
+    puser = (cfg.get("plane") or {}).get("user") or {}
+    email = str(puser.get("email") or f"{name}@devos.local")
+    has_tok = os.path.isfile(os.path.join(tokens_dir, f"{name}.token"))
+    user_col = f"{email} {'[ok]' if has_tok else '[--]'}"
+    triggers = (cfg.get("plane") or {}).get("triggers") or []
+    trig_str = ", ".join(triggers) if triggers else "(manual / gerente)"
+    print(f"{name:<14} {enabled:<6} {model:<23} {ws:<9} {user_col:<28} {trig_str}")
+PY
+        ;;
+      reload)
+        "${DEVOS_HOME}/scripts/install.sh"
+        ;;
+      *)
+        echo "Uso: devos agents <ls|reload>" >&2; exit 1
+        ;;
+    esac
+    ;;
+
+  manager)
+    REPO_DIR="$(pwd)"
+    FORCE_ATTACH=0
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --repo)   REPO_DIR="$(cd "$2" && pwd)"; shift 2 ;;
+        --attach) FORCE_ATTACH=1; shift ;;
+        *)        echo "Opção desconhecida: $1" >&2; exit 1 ;;
+      esac
+    done
+
+    REPO_NAME="$(basename "${REPO_DIR}" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g')"
+    TERM_NAME="manager-${REPO_NAME}"
+    PROJECT="$(read_devos_toml "${REPO_DIR}" "plane.project")"
+
+    if ! hc get "${TERM_NAME}" >/dev/null 2>&1; then
+      PROJECT_HINT=""
+      [[ -n "${PROJECT}" ]] && PROJECT_HINT=" Projeto Plane: '${PROJECT}'."
+      echo "==> Iniciando gerente '${TERM_NAME}' em ${REPO_DIR}"
+      hc run --bg --keep --name "${TERM_NAME}" --cwd "${REPO_DIR}" manager "Sessão de gerenciamento iniciada em ${REPO_DIR}.${PROJECT_HINT} Aguarde instruções do Humano."
+    else
+      echo "==> Gerente já ativo: ${TERM_NAME}"
+    fi
+
+    if [[ "${FORCE_ATTACH}" -eq 0 ]] && command -v herdr-app >/dev/null 2>&1 && herdr-app status >/dev/null 2>&1; then
+      herdr_attach_pane "${TERM_NAME}" tab
+      echo "==> Gerente aberto e focado no Herdr (aba '${TERM_NAME}'). Novos agentes dividirão a tela ao lado automaticamente."
+    else
+      exec hc attach "${TERM_NAME}"
+    fi
+    ;;
+
+  watch)
+    if ! command -v herdr-app >/dev/null 2>&1 || ! herdr-app status >/dev/null 2>&1; then
+      echo "Herdr GUI (herdr-app) não está aberto nesta sessão." >&2
+      exit 1
+    fi
+    # Primeiro garante que qualquer manager ativo tenha sua aba própria
+    for t in $(hc ls --json | python3 -c 'import json,sys; [print(x["address"]) for x in json.load(sys.stdin).get("terminals",[]) if x.get("state")=="live" and (x.get("name") or "").startswith("manager-")]'); do
+      herdr_attach_pane "$t" tab
+    done
+    # Depois abre em panes divididos todos os agentes especialistas ativos
+    for t in $(hc ls --json | python3 -c 'import json,sys; prefixes=("po-","architect-","sm-","dev-","qa-","security-","devops-"); [print(x["address"]) for x in json.load(sys.stdin).get("terminals",[]) if x.get("state")=="live" and (x.get("name") or "").startswith(prefixes)]'); do
+      herdr_attach_pane "$t" auto
+    done
+    echo "==> Panes sincronizados no Herdr."
+    ;;
+
+  wait)
+    [[ $# -lt 1 ]] && { echo "Uso: devos wait <terminal> [--issue <ID>] [--timeout S]" >&2; exit 1; }
+    TERM_TARGET="$1"
+    shift
+    TIMEOUT=300
+    WATCH_ISSUE=""
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --timeout) TIMEOUT="$2"; shift 2 ;;
+        --issue)   WATCH_ISSUE="$2"; shift 2 ;;
+        *) echo "Opção desconhecida: $1" >&2; exit 1 ;;
+      esac
+    done
+    python3 - "${TERM_TARGET}" "${TIMEOUT}" "${WATCH_ISSUE}" <<'PY'
+import json, subprocess, sys, time
+
+target = sys.argv[1]
+timeout = int(sys.argv[2])
+watch_issue = sys.argv[3].strip()
+deadline = time.time() + timeout
+idle_hits = 0
+
+def get_issue_state(issue_id):
+    if not issue_id:
+        return ""
+    r = subprocess.run(["planecli", "--no-cache", "wi", "show", issue_id, "--no-comments", "--json"], capture_output=True, text=True)
+    if r.returncode != 0:
+        return ""
+    try:
+        return str(json.loads(r.stdout).get("state") or "")
+    except Exception:
+        return ""
+
+initial_state = get_issue_state(watch_issue) if watch_issue else ""
+last_plane_check = time.time()
+
+while time.time() < deadline:
+    res = subprocess.run(["hc", "get", target, "--json"], capture_output=True, text=True)
+    if res.returncode != 0:
+        print(f"Terminal '{target}' não encontrado.", file=sys.stderr)
+        sys.exit(1)
+    info = json.loads(res.stdout)
+    state = info.get("state", "")
+    status = info.get("status")
+    if state == "finished" or status in ("done", "blocked", "error"):
+        print(f"{target}: state={state} status={status}")
+        sys.exit(0)
+
+    scr = subprocess.run(["hc", "read", target, "--lines", "0"], capture_output=True, text=True).stdout
+    tail = "\n".join(scr.splitlines()[-12:])
+    busy = any(tok in tail for tok in ("ctrl+c to stop", "Thinking", "Running", "Generating", "Waiting"))
+    ready_prompt = ("Add a follow-up" in tail) or ("Plan, search, build anything" in tail)
+    if ready_prompt and not busy:
+        idle_hits += 1
+        if idle_hits >= 2:
+            print(f"{target}: idle (turno concluído)")
+            sys.exit(0)
+    else:
+        idle_hits = 0
+
+    if watch_issue and initial_state and (time.time() - last_plane_check) >= 15:
+        last_plane_check = time.time()
+        cur_state = get_issue_state(watch_issue)
+        if cur_state and cur_state != initial_state:
+            print(f"{target}: card {watch_issue} mudou de estado no Plane")
+            sys.exit(0)
+
+    time.sleep(3)
+
+print(f"{target}: timeout após {timeout}s", file=sys.stderr)
+sys.exit(124)
+PY
+    ;;
+
+  memory)
+    ACTION="${1:-status}"
+    shift || true
+    if ! command -v ai-memory >/dev/null 2>&1; then
+      echo "Erro: ai-memory não encontrado. Instale com:" >&2
+      echo "  curl -fsSL https://github.com/akitaonrails/ai-memory/releases/latest/download/install.sh | sh" >&2
+      exit 1
+    fi
+    case "${ACTION}" in
+      status) ai-memory status "$@" ;;
+      search) ai-memory search "$@" ;;
+      setup)  ai-memory setup --yes --agent cursor --agent opencode --agent kiro-cli --agent antigravity-cli --agent grok "$@" ;;
+      *)      ai-memory "${ACTION}" "$@" ;;
+    esac
+    ;;
+
+  board)
+    PROJECT="${1:-$(read_devos_toml "$(pwd)" "plane.project")}"
+    if [[ -n "${PROJECT}" ]]; then
+      planecli --no-cache wi ls -p "${PROJECT}"
+    else
+      planecli --no-cache wi ls
+    fi
+    ;;
+
+  run)
+    herdr_attach_pane() {
+  local target_name="$1"
+  local mode="${2:-auto}"    # tab | auto | right | down
+  command -v herdr-app >/dev/null 2>&1 || return 0
+  herdr-app status >/dev/null 2>&1 || return 0
+
+  python3 - "${target_name}" "${mode}" <<'PY'
+import json, subprocess, sys
+
+target_name, mode = sys.argv[1], sys.argv[2]
+
+def run_json(cmd):
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode != 0:
+        return None
+    try:
+        return json.loads(r.stdout)
+    except Exception:
+        return None
+
+info = run_json(["hc", "get", target_name, "--json"])
+if not info or info.get("state") != "live":
+    sys.exit(0)
+term_id = info.get("address") or target_name
+
+layout = run_json(["herdr-app", "ls"])
+if not layout:
+    sys.exit(0)
+
+# Mapeia terminais já visíveis em panes e encontra a aba do manager (se existir)
+pane_terms = set()
+manager_tab_terms = []
+for sp in layout.get("spaces") or []:
+    for tab in sp.get("tabs") or []:
+        tlist = tab.get("terminals") or []
+        names = [(t.get("terminal"), t.get("name") or "") for t in tlist]
+        for tid, _ in names:
+            if tid:
+                pane_terms.add(tid)
+        if any(n.startswith("manager-") for _, n in names):
+            manager_tab_terms = [tid for tid, _ in names if tid]
+
+if term_id in pane_terms:
+    if mode == "tab":
+        subprocess.run(["herdr-app", "do", "agent.focus", "--terminal", term_id], capture_output=True)
+    sys.exit(0)
+
+if mode == "tab":
+    subprocess.run(["herdr-app", "do", "terminal.keep", "--terminal", term_id, "--place", "tab"], capture_output=True)
+    subprocess.run(["herdr-app", "do", "agent.focus", "--terminal", term_id], capture_output=True)
+    sys.exit(0)
+
+# Modo worker (auto/right/down): divide o painel ao lado do manager (se aberto)
+if manager_tab_terms:
+    if len(manager_tab_terms) == 1:
+        anchor = manager_tab_terms[0]
+        place = "right" if mode == "auto" else mode
+    else:
+        anchor = manager_tab_terms[-1]
+        place = "down" if mode == "auto" else mode
+    subprocess.run(["herdr-app", "do", "agent.focus", "--terminal", anchor], capture_output=True)
+    subprocess.run(["herdr-app", "do", "terminal.keep", "--terminal", term_id, "--place", place], capture_output=True)
+    # Devolve o foco ao manager para o usuário continuar digitando sem interrupção
+    subprocess.run(["herdr-app", "do", "agent.focus", "--terminal", manager_tab_terms[0]], capture_output=True)
+else:
+    place = "right" if mode == "auto" else mode
+    subprocess.run(["herdr-app", "do", "terminal.keep", "--terminal", term_id, "--place", place], capture_output=True)
+PY
+}
+
+[[ $# -lt 1 ]] && usage
+    ISSUE_ID="$1"
+    shift
+
+    FORCED_ROLE=""
+    REPO_DIR="$(pwd)"
+    ATTACH=0
+    OPEN_PANE=1
+
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --role)    FORCED_ROLE="$2"; shift 2 ;;
+        --repo)    REPO_DIR="$(cd "$2" && pwd)"; shift 2 ;;
+        --attach)  ATTACH=1; shift ;;
+        --no-pane) OPEN_PANE=0; shift ;;
+        *)         echo "Opção desconhecida: $1" >&2; exit 1 ;;
+      esac
+    done
+
+    PROJECT="$(read_devos_toml "${REPO_DIR}" "plane.project")"
+    BASE_BRANCH="$(read_devos_toml "${REPO_DIR}" "git.base_branch")"
+
+    STATE=""
+    TITLE="task"
+    if [[ -z "${FORCED_ROLE}" ]]; then
+      if ! command -v planecli >/dev/null 2>&1; then
+        echo "Erro: planecli não encontrado. Instale planecli ou use --role <agente>." >&2
+        exit 1
+      fi
+      JSON_OUT="$(planecli --no-cache wi show "${ISSUE_ID}" --json)"
+      read -r STATE PROJECT_UUID < <(python3 -c '
+import json, sys
+data = json.load(sys.stdin)
+s = data.get("state_detail") or data.get("state_detail_name") or data.get("state_name") or data.get("state") or ""
+if isinstance(s, dict):
+    s = s.get("name", "")
+proj = str(data.get("project") or "").strip()
+print(f"{str(s).strip()}\t{proj}")
+' <<< "${JSON_OUT}")
+      # Se o planecli devolveu UUID de estado, resolve o nome real via state ls
+      if [[ "${STATE}" =~ ^[0-9a-fA-F-]{36}$ ]]; then
+        STATE_PROJECT="${PROJECT:-${PROJECT_UUID}}"
+        STATES_JSON="$(planecli --no-cache state ls -p "${STATE_PROJECT}" --json 2>/dev/null || echo '[]')"
+        STATE="$(python3 -c '
+import json, sys
+target = sys.argv[1]
+states = json.load(sys.stdin)
+for st in states:
+    if isinstance(st, dict) and st.get("id") == target:
+        print(st.get("name", target))
+        sys.exit(0)
+print(target)
+' "${STATE}" <<< "${STATES_JSON}")"
+      fi
+      TITLE="$(python3 -c '
+import json, sys
+data = json.load(sys.stdin)
+print((data.get("name") or data.get("title") or "task").replace("\n", " ").strip())
+' <<< "${JSON_OUT}")"
+
+      # Gates humanos explícitos
+      case "${STATE,,}" in
+        "ready to merge")
+          echo "Card ${ISSUE_ID} está em '${STATE}' (Gate Humano #3: revisão e merge)."
+          echo "Se quiser acionar um agente manualmente, use: devos run ${ISSUE_ID} --role <agente>"
+          exit 0
+          ;;
+        "blocked")
+          echo "Card ${ISSUE_ID} está em 'Blocked'. Leia os comentários no Plane (planecli wi show ${ISSUE_ID}) antes de retomar."
+          exit 0
+          ;;
+        "done")
+          echo "Card ${ISSUE_ID} já está em 'Done'."
+          exit 0
+          ;;
+      esac
+
+      MATCH="$(resolve_agent_from_yaml "by-state" "${STATE}" || true)"
+      if [[ -z "${MATCH}" ]]; then
+        echo "Nenhum agente ativo em ${AGENTS_DIR} tem trigger para o estado '${STATE}'." >&2
+        echo "Veja os gatilhos configurados com: devos agents ls" >&2
+        echo "Ou force um agente com: devos run ${ISSUE_ID} --role <agente>" >&2
+        exit 1
+      fi
+    else
+      MATCH="$(resolve_agent_from_yaml "by-name" "${FORCED_ROLE}" || true)"
+      if [[ -z "${MATCH}" ]]; then
+        echo "Agente '${FORCED_ROLE}' não encontrado ou desativado em ${AGENTS_DIR}." >&2
+        echo "Veja os agentes disponíveis com: devos agents ls" >&2
+        exit 1
+      fi
+    fi
+
+    ROLE="$(printf '%s' "${MATCH}" | cut -f1)"
+    WS_MODE="$(printf '%s' "${MATCH}" | cut -f2)"
+
+    TARGET_CWD="${REPO_DIR}"
+    if [[ "${WS_MODE}" == "worktree" ]]; then
+      TARGET_CWD="$("${DEVOS_HOME}/scripts/worktree.sh" create "${REPO_DIR}" "${ISSUE_ID}" "${TITLE}" "${BASE_BRANCH}")"
+    fi
+
+    TERM_NAME="${ROLE}-$(echo "${ISSUE_ID}" | tr '[:upper:]' '[:lower:]')"
+    PROJECT_HINT=""
+    [[ -n "${PROJECT}" ]] && PROJECT_HINT=" do projeto '${PROJECT}'"
+    REPORT_HINT=""
+    [[ -n "${HC_TERMINAL_ID:-}" ]] && REPORT_HINT=" Ao concluir ou travar, reporte com: hc send ${HC_TERMINAL_ID} \"[${ROLE^^}] ${ISSUE_ID} -> <ESTADO>: <resumo>\"."
+
+    TASK_PROMPT="Atue como ${ROLE} no card ${ISSUE_ID}${PROJECT_HINT} no Plane. Diretório de trabalho: ${TARGET_CWD}. Leia o card com 'planecli --no-cache wi show ${ISSUE_ID}' e siga seu protocolo.${REPORT_HINT}"
+
+    echo "==> Card: ${ISSUE_ID} | Estado: ${STATE:-forçado} | Agente: ${ROLE} (workspace=${WS_MODE})"
+    echo "==> CWD:  ${TARGET_CWD}"
+    echo "==> Herdr terminal: ${TERM_NAME}"
+
+    hc run --bg --name "${TERM_NAME}" --cwd "${TARGET_CWD}" "${ROLE}" "${TASK_PROMPT}"
+
+    if [[ "${OPEN_PANE}" -eq 1 ]]; then
+      herdr_attach_pane "${TERM_NAME}" auto || true
+    fi
+
+    if [[ "${ATTACH}" -eq 1 ]]; then
+      exec hc attach "${TERM_NAME}"
+    else
+      echo "Agente iniciado. Acompanhe no pane do Herdr ou via: hc attach ${TERM_NAME}"
+    fi
+    ;;
+
+  *)
+    usage
+    ;;
+esac

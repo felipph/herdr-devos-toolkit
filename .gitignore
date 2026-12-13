@@ -1,0 +1,16 @@
+# Plane local secrets & persistent volume data
+plane/.env
+plane/data/
+
+# Generated Herdr templates (compiled from agents/*.yaml)
+templates/
+
+# Local cloned tools & venvs
+tools/
+
+# Local per-agent Plane API tokens (never commit)
+secrets/
+
+# OS / Editor
+.DS_Store
+*.swp

@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  cat <<EOF
+Uso:
+  devos-worktree create <REPO_PATH> <ISSUE_ID> [slug] [base_branch]
+  devos-worktree path   <REPO_PATH> <ISSUE_ID>
+  devos-worktree ls     <REPO_PATH>
+  devos-worktree remove <REPO_PATH> <ISSUE_ID>
+EOF
+  exit 1
+}
+
+[[ $# -lt 2 ]] && usage
+
+CMD="$1"
+REPO_PATH="$(cd "$2" && pwd)"
+REPO_NAME="$(basename "${REPO_PATH}")"
+WORKTREE_ROOT="$(dirname "${REPO_PATH}")/.worktrees/${REPO_NAME}"
+
+case "${CMD}" in
+  path)
+    [[ $# -lt 3 ]] && usage
+    ISSUE_ID="$3"
+    echo "${WORKTREE_ROOT}/${ISSUE_ID}"
+    ;;
+
+  create)
+    [[ $# -lt 3 ]] && usage
+    ISSUE_ID="$3"
+    RAW_SLUG="${4:-task}"
+    SLUG="$(echo "${RAW_SLUG}" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/^-+|-+$//g' | cut -c1-40)"
+    BASE_BRANCH="${5:-$(git -C "${REPO_PATH}" symbolic-ref --short HEAD 2>/dev/null || echo main)}"
+    BRANCH="feat/${ISSUE_ID}-${SLUG}"
+    WT_DIR="${WORKTREE_ROOT}/${ISSUE_ID}"
+
+    mkdir -p "${WORKTREE_ROOT}"
+
+    if [[ -d "${WT_DIR}" ]]; then
+      echo "${WT_DIR}"
+      exit 0
+    fi
+
+    if git -C "${REPO_PATH}" show-ref --verify --quiet "refs/heads/${BRANCH}"; then
+      # Se a branch existente está vazia (0 commits à frente da base antiga), recria a partir da base atual
+      AHEAD="$(git -C "${REPO_PATH}" rev-list --count "${BASE_BRANCH}..${BRANCH}" 2>/dev/null || echo 1)"
+      if [[ "${AHEAD}" -eq 0 ]]; then
+        git -C "${REPO_PATH}" branch -f "${BRANCH}" "${BASE_BRANCH}" >&2
+      fi
+      git -C "${REPO_PATH}" worktree add "${WT_DIR}" "${BRANCH}" >&2
+    else
+      git -C "${REPO_PATH}" worktree add -b "${BRANCH}" "${WT_DIR}" "${BASE_BRANCH}" >&2
+    fi
+
+    echo "${WT_DIR}"
+    ;;
+
+  ls)
+    git -C "${REPO_PATH}" worktree list
+    ;;
+
+  remove)
+    [[ $# -lt 3 ]] && usage
+    ISSUE_ID="$3"
+    WT_DIR="${WORKTREE_ROOT}/${ISSUE_ID}"
+    if [[ -d "${WT_DIR}" ]]; then
+      git -C "${REPO_PATH}" worktree remove "${WT_DIR}"
+      echo "Worktree removida: ${WT_DIR}"
+    else
+      echo "Worktree não encontrada: ${WT_DIR}" >&2
+      exit 1
+    fi
+    ;;
+
+  *)
+    usage
+    ;;
+esac
