@@ -120,7 +120,7 @@ for path in yaml_files:
     triggers = (cfg.get("plane") or {}).get("triggers") or []
     trig_str = ", ".join(triggers) if triggers else "(manual/gerente)"
     model_str = model or "(default)"
-    print(f"  [ativo] {name:<13} model={model_str:<22} ws={ws_mode:<8} triggers={trig_str}")
+    print(f"  [ativo] {name:<18} model={model_str:<22} ws={ws_mode:<8} triggers={trig_str}")
 
     if escalation_model:
         strong_name = f"{name}-strong"
@@ -128,7 +128,46 @@ for path in yaml_files:
             strong_name, command, escalation_model, model_flag, ws_mode,
             f"[Escalonado] {description}", ready, submit, stop, body
         )
-        print(f"  [ativo] {strong_name:<13} model={escalation_model:<22} ws={ws_mode:<8} triggers=(escalonamento)")
+        print(f"  [ativo] {strong_name:<18} model={escalation_model:<22} ws={ws_mode:<8} triggers=(escalonamento)")
+
+    fallback = runner.get("fallback")
+    if fallback is not None:
+        if not isinstance(fallback, dict):
+            print(f"  [erro] {path}: runner.fallback deve ser um objeto com 'command' e/ou 'model'", file=sys.stderr)
+            sys.exit(1)
+        fb_command_raw = str(fallback.get("command") or "").strip()
+        fb_model = str(fallback.get("model") or "").strip()
+        if not fb_command_raw and not fb_model:
+            print(f"  [erro] {path}: runner.fallback precisa definir ao menos 'command' ou 'model'", file=sys.stderr)
+            sys.exit(1)
+
+        fb_command = fb_command_raw or command
+        if fb_model:
+            fb_model_final = fb_model
+        elif not fb_command_raw or fb_command_raw == command:
+            fb_model_final = model
+        else:
+            fb_model_final = ""
+        fb_model_flag_raw = str(fallback.get("model_flag") or "").strip()
+        if fb_model_flag_raw:
+            fb_model_flag = fb_model_flag_raw
+        elif not fb_command_raw or fb_command_raw == command:
+            fb_model_flag = model_flag
+        else:
+            fb_model_flag = "--model"
+
+        fb_ready = str(fallback.get("ready") or ready).strip()
+        fb_submit = str(fallback.get("submit") or submit).strip()
+        fb_stop = str(fallback.get("stop") or stop).strip()
+        fb_name = f"{name}-fallback"
+
+        emit_template(
+            fb_name, fb_command, fb_model_final, fb_model_flag, ws_mode,
+            f"[Fallback] {description}", fb_ready, fb_submit, fb_stop, body
+        )
+        fb_cli = fb_command.split()[0]
+        fb_model_str = fb_model_final or "(default)"
+        print(f"  [ativo] {fb_name:<18} model={fb_model_str:<22} ws={ws_mode:<8} triggers=(fallback: {fb_cli})")
 PY
 
 echo "==> Instalando comandos em ${LOCAL_BIN_DIR}"

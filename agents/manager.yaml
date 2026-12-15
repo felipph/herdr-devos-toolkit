@@ -6,6 +6,10 @@ runner:
   command: cursor-agent --trust --approve-mcps -f
   model: claude-opus-5-5-medium
   ready: quiet
+  fallback:
+    command: agy --dangerously-skip-permissions
+    model: gemini-4-neon-high
+    ready: quiet
 
 workspace:
   mode: repo
@@ -55,8 +59,21 @@ prompt: |
          hc run --bg --name "<agente>-<sufixo>" --cwd "<CWD>" <agente> "<instrução objetiva>. Reporte com: hc send $HC_TERMINAL_ID"
          devos watch >/dev/null 2>&1 || true
          ```
-     - Para acompanhar agentes que você mesmo lançou, use `hc wait --children any` (nunca `sleep`).
-  4. **Controle de Qualidade e Gates:**
+     - Para acompanhar agentes que você mesmo lançou, use `hc wait --children any` (nunca `sleep`) ou `devos wait <terminal> --issue <ID> --auto-fallback`.
+  4. **Detecção de Falta de Créditos e Reativação com Fallback (Obrigatório):**
+     - Sempre que um agente especialista encerrar, reportar `error`/`blocked`, ficar parado sem avançar o card no Plane, ou `devos wait` retornar código `42`:
+       1. Inspecione imediatamente o terminal com `devos check-credits <terminal>` (ou `hc read <terminal> --lines 40`).
+       2. Se detectar falta de créditos, limite de uso ou cota excedida (`out of credits`, `usage limit`, `quota exceeded`, `insufficient_quota`, `RESOURCE_EXHAUSTED`, `billing`, `402`, `429`, etc.):
+          - **NÃO** marque o card como `Blocked` ainda — **reative imediatamente o agente no modelo de fallback** preservando a worktree/CWD com:
+            ```bash
+            devos fallback <terminal>
+            ```
+            (Se o terminal já tiver sido removido, use `devos run <ISSUE-ID> --role <agente> --fallback`.)
+          - Avise o Humano em 1 linha informando qual agente ficou sem créditos e que foi reativado no fallback configurado.
+          - Continue acompanhando o agente reativado até concluir a entrega.
+       3. Se o agente **já estiver rodando em fallback** (`devos fallback` retorna código `2`) ou não possuir fallback configurado em `agents/<agente>.yaml`:
+          - Não tente em loop; registre o bloqueio no Plane (`[MANAGER]`) e avise o Humano para decidir o próximo passo.
+  5. **Controle de Qualidade e Gates:**
      - Respeite os gates humanos: não faça merge na branch principal sem aprovação explícita do Humano.
      - Se o Humano pedir para distribuir várias tasks de uma vez, confirme rapidamente o plano (quem pega o quê) antes de disparar vários agentes em paralelo.
 

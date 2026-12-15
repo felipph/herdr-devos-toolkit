@@ -46,26 +46,44 @@ if [[ "${WS_MODE}" == "worktree" ]]; then
   fi
 fi
 
-# 2. Identidade própria no Plane (base name sem sufixo -strong)
-BASE_AGENT="${AGENT_NAME%-strong}"
+# 2. Identidade própria no Plane (base name sem sufixo -strong ou -fallback)
+IS_FALLBACK=0
+BASE_AGENT="${AGENT_NAME}"
+if [[ "${AGENT_NAME}" == *-strong ]]; then
+  BASE_AGENT="${AGENT_NAME%-strong}"
+elif [[ "${AGENT_NAME}" == *-fallback ]]; then
+  BASE_AGENT="${AGENT_NAME%-fallback}"
+  IS_FALLBACK=1
+fi
+
 TOKEN_FILE="${DEVOS_HOME}/secrets/plane-tokens/${BASE_AGENT}.token"
 export DEVOS_AGENT_NAME="${AGENT_NAME}"
+export DEVOS_BASE_AGENT="${BASE_AGENT}"
+export DEVOS_IS_FALLBACK="${IS_FALLBACK}"
+export DEVOS_AGENT_CLI="${1:+$(basename "$1")}"
 
 if [[ -f "${TOKEN_FILE}" ]]; then
   PLANE_API_KEY="$(tr -d '\r\n' < "${TOKEN_FILE}")"
   export PLANE_API_KEY
 fi
 
-# 3. Resolução de modelo em runtime: DEVOS_MODEL > .devos.toml [models] > YAML default
+# 3. Resolução de modelo em runtime: DEVOS_MODEL > .devos.toml > YAML default
+# Em modo fallback, NÃO herda [models][BASE_AGENT] (que é o modelo primário sem créditos);
+# aceita [fallback_models][BASE_AGENT|AGENT_NAME] ou [models][AGENT_NAME] explícito.
 RESOLVED_MODEL="${DEVOS_MODEL:-}"
 if [[ -z "${RESOLVED_MODEL}" && -f ".devos.toml" ]]; then
-  RESOLVED_MODEL="$(python3 - "${AGENT_NAME}" "${BASE_AGENT}" <<'PY'
+  RESOLVED_MODEL="$(python3 - "${AGENT_NAME}" "${BASE_AGENT}" "${IS_FALLBACK}" <<'PY'
 import sys, tomllib
 try:
     with open(".devos.toml", "rb") as f:
         data = tomllib.load(f)
+    agent_name, base_agent, is_fallback = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
     models = data.get("models") or {}
-    val = models.get(sys.argv[1]) or models.get(sys.argv[2]) or ""
+    if is_fallback:
+        fb_models = data.get("fallback_models") or {}
+        val = fb_models.get(agent_name) or fb_models.get(base_agent) or models.get(agent_name) or ""
+    else:
+        val = models.get(agent_name) or models.get(base_agent) or ""
     print(str(val).strip())
 except Exception:
     pass

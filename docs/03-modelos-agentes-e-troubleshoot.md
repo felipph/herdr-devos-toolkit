@@ -14,27 +14,57 @@ DEVOS_MODEL=claude-opus-5-5-high devos run SYS-12 --role dev-backend
 ```
 
 ### Nível 2 — Override por projeto (`.devos.toml` no repositório alvo)
-Ideal se um projeto crítico (ex: pagamentos/auth) precisa de Opus em tudo:
+Ideal se um projeto crítico (ex: pagamentos/auth) precisa de Opus em tudo, com fallback próprio por projeto:
 ```toml
 [models]
 dev-backend = "claude-opus-5-5-high"
 dev-frontend = "grok-4.7-high"
-```
 
-### Nível 3 — Padrão global por agente (`agents/<nome>.yaml`)
+[fallback_models]
+qa = "gemini-4-neon-high"
+architect = "gemini-4-neon-high"
+```
+> Nota: em modo fallback (`<agente>-fallback`), o `run-agent.sh` **não** herda `[models.<agente>]` (para evitar voltar ao modelo primário sem créditos). Ele respeita `DEVOS_MODEL`, depois `[fallback_models.<agente>]` (ou `[models.<agente>-fallback]`), e por fim o `runner.fallback.model` do YAML.
+
+### Nível 3 — Padrão global por agente (`agents/<nome>.yaml`) com Fallback
+Cada agente pode declarar um `runner.fallback` com outro **code-agent** e/ou outro **modelo** (ex: `agy --dangerously-skip-permissions` + `gemini-4-neon-high`, ou `cursor-agent --trust --approve-mcps -f` + `grok-4.7-high`):
 ```yaml
 runner:
   command: cursor-agent --trust --approve-mcps -f
-  model: grok-4.7-high                     # modelo padrão do agente
+  model: claude-opus-5-5-high              # modelo padrão do agente
   model_flag: --model                      # troque por -m se usar opencode
   escalation_model: claude-opus-5-5-high   # gera automaticamente o template "<nome>-strong"
   ready: quiet
+  fallback:                                # gera automaticamente o template "<nome>-fallback"
+    command: agy --dangerously-skip-permissions   # opcional (herda runner.command se omitido)
+    model: gemini-4-neon-high                     # modelo de fallback
+    model_flag: --model                           # opcional (padrão --model para outro CLI)
+    ready: quiet                                  # opcional (herda runner.ready se omitido)
+```
+Outro exemplo usando o mesmo CLI com modelo mais barato:
+```yaml
+  fallback:
+    command: cursor-agent --trust --approve-mcps -f
+    model: grok-4.7-high
+    ready: quiet
 ```
 Depois de editar qualquer YAML, recarregue no Herdr:
 ```bash
 devos agents reload
 devos agents ls
 ```
+
+### Detecção de Falta de Créditos e Reativação Automática
+Quando um agente fica sem créditos / atinge limite de uso / cota (`out of credits`, `usage limit`, `quota exceeded`, `RESOURCE_EXHAUSTED`, `402`/`429`):
+- **Via Manager (`devos manager`)**: o `manager` (e o `sm`) detecta o erro via `devos check-credits <terminal>` / `hc read` ou `devos wait --auto-fallback` e executa `devos fallback <terminal>` automaticamente, preservando a mesma worktree/CWD e continuando exatamente de onde o agente parou (sem loop se já estiver em fallback).
+- **Manualmente ou em scripts**:
+  ```bash
+  devos check-credits qa-sys-2              # retorna exit 42 se detectar falta de créditos
+  devos fallback qa-sys-2                   # encerra qa-sys-2 e reativa com qa-fallback na mesma worktree
+  devos run SYS-2 --role qa --fallback      # sobe diretamente no modelo de fallback
+  devos wait qa-sys-2 --issue SYS-2 --auto-fallback
+  devos manager --fallback                  # reativa o próprio manager no fallback
+  ```
 
 > **Dica de assinatura (economia real):**
 > Use `claude-opus-5-5-high` nos papéis de **alta alavancagem** (`po`, `architect`, `qa`, `security`), `claude-opus-5-5-medium` no `manager` e `grok-4.7-high` (sem `-fast` em background) nos devs. Quando o Arquiteto entrega um bom Mapa de Classes, o Grok 4.7 implementa muito bem — e o QA em Opus 5.5 funciona como rede de segurança de outra família de modelo.

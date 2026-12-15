@@ -83,8 +83,13 @@ description: Desenvolvedor — implementa 1 sub-task em git worktree isolada
 enabled: true
 
 runner:
-  command: cursor-agent   # opções: cursor-agent, opencode, kiro-cli chat, claude, codex --no-daemon
+  command: cursor-agent --trust --approve-mcps -f   # opções: cursor-agent, agy --dangerously-skip-permissions, opencode, kiro-cli chat, claude, codex --no-daemon
+  model: claude-opus-5-5-high
   ready: quiet            # use "quiet" para CLIs que não emitem OSC 7501; "auto" para nativos
+  fallback:               # opcional: gera "<agente>-fallback" para reativação automática ao ficar sem créditos
+    command: agy --dangerously-skip-permissions   # opcional (herda runner.command se omitido)
+    model: gemini-4-neon-high                     # ex: gemini-4-neon-high ou grok-4.7-high
+    ready: quiet                                  # opcional (herda runner.ready se omitido)
 
 workspace:
   mode: worktree          # "repo" (raiz do repositório) ou "worktree" (isolada por issue)
@@ -256,14 +261,16 @@ devos run AIF-1 --role security --attach
 
 ```bash
 # Equipe e roteamento
-devos manager                         # abre/foca o Engineering Manager numa aba do Herdr
-devos run <ID> [--attach] [--no-pane] # aciona agente pelo estado e abre pane dividido no Herdr
-devos run <ID> --role <agente>        # força um agente específico
-devos watch                           # abre em panes divididos todos os agentes ativos sem pane
-devos agents ls                       # lista todos os agentes YAML e seus gatilhos
-devos agents reload                   # recompila agents/*.yaml -> Herdr
-devos wait <term> [--issue <ID>]      # aguarda conclusão de turno no Herdr / mudança no Plane
-devos board [PROJETO]                 # lista cards do Plane
+devos manager [--fallback]                     # abre/foca o Engineering Manager numa aba do Herdr (ou em modo fallback)
+devos run <ID> [--fallback] [--attach] [--no-pane] # aciona agente pelo estado (ou direto no fallback) e abre pane no Herdr
+devos run <ID> --role <agente> [--fallback]    # força um agente específico
+devos fallback <terminal> [--attach]           # encerra terminal sem créditos e reativa no fallback preservando CWD/worktree
+devos check-credits <terminal> [--json]        # detecta erro de créditos/cota no terminal (exit 42 se sem créditos)
+devos watch                                    # abre em panes divididos todos os agentes ativos sem pane
+devos agents ls                                # lista todos os agentes YAML, runners, fallbacks e gatilhos
+devos agents reload                            # recompila agents/*.yaml -> Herdr
+devos wait <term> [--issue <ID>] [--auto-fallback] # aguarda turno / mudança no Plane (e reativa fallback se sem créditos)
+devos board [PROJETO]                          # lista cards do Plane
 
 # Memória persistente (ai-memory)
 devos memory status | search "<termo>" | setup

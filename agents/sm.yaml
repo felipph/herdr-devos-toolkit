@@ -7,6 +7,10 @@ runner:
   model: grok-4.7-high
   escalation_model: claude-opus-5-5-high
   ready: quiet
+  fallback:
+    command: agy --dangerously-skip-permissions
+    model: gemini-4-neon-high
+    ready: quiet
 
 workspace:
   mode: repo
@@ -55,7 +59,10 @@ prompt: |
        devos watch >/dev/null 2>&1 || true
        ```
   5. **Aguarde os filhos sem polling:**
-     - Use `hc wait --children any` (nunca `sleep` nem loops).
+     - Use `hc wait --children any` (nunca `sleep` nem loops) ou `devos wait <terminal> --issue <ID> --auto-fallback`.
+     - **Se um agente filho parar por falta de créditos / limite de uso / cota** (verifique com `devos check-credits <terminal>` ou `hc read <terminal> --lines 40`):
+       - Reative-o imediatamente no fallback preservando a worktree com `devos fallback <terminal>` e continue aguardando.
+       - Só escale para `Blocked`/Humano se o fallback também falhar ou não existir (`exit 2`).
      - Quando um Dev finalizar (`QA / Review`):
        - Encerre e limpe o terminal do Dev (`hc kill <name> && hc rm <name>`).
        - Lance o agente `qa` na **mesma worktree**:
