@@ -1,6 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+SOURCE="${BASH_SOURCE[0]}"
+while [[ -L "$SOURCE" ]]; do
+  DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+  SOURCE="$(readlink "$SOURCE")"
+  [[ "$SOURCE" != /* ]] && SOURCE="$DIR/$SOURCE"
+done
+DEVOS_HOME="$(cd -P "$(dirname "$SOURCE")/.." && pwd)"
+
 usage() {
   cat <<EOF
 Uso:
@@ -18,6 +26,16 @@ CMD="$1"
 REPO_PATH="$(cd "$2" && pwd)"
 REPO_NAME="$(basename "${REPO_PATH}")"
 WORKTREE_ROOT="$(dirname "${REPO_PATH}")/.worktrees/${REPO_NAME}"
+
+sync_worktree_skills() {
+  local wt_dir="$1"
+  if [[ -d "${REPO_PATH}/.devos" ]]; then
+    python3 "${DEVOS_HOME}/scripts/devos_lib.py" \
+      --devos-home "${DEVOS_HOME}" \
+      --repo "${REPO_PATH}" \
+      skills-sync --target "${wt_dir}" >/dev/null 2>&1 || true
+  fi
+}
 
 case "${CMD}" in
   path)
@@ -38,6 +56,7 @@ case "${CMD}" in
     mkdir -p "${WORKTREE_ROOT}"
 
     if [[ -d "${WT_DIR}" ]]; then
+      sync_worktree_skills "${WT_DIR}"
       echo "${WT_DIR}"
       exit 0
     fi
@@ -53,6 +72,7 @@ case "${CMD}" in
       git -C "${REPO_PATH}" worktree add -b "${BRANCH}" "${WT_DIR}" "${BASE_BRANCH}" >&2
     fi
 
+    sync_worktree_skills "${WT_DIR}"
     echo "${WT_DIR}"
     ;;
 

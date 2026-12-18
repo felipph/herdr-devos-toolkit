@@ -11,6 +11,8 @@ tools/
 # Local per-agent Plane API tokens (never commit)
 secrets/
 
-# OS / Editor
+# OS / Editor / Python cache
 .DS_Store
 *.swp
+__pycache__/
+*.pyc

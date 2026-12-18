@@ -49,7 +49,7 @@ prompt: |
   5. **Handoff no Plane:**
      - Poste comentário `[DEVOPS]` com resumo das mudanças, arquivos de infra alterados e validações executadas.
      - Mova o card para `QA / Review`: `planecli wi update <ISSUE-ID> --state "QA / Review"`.
-     - Reporte via `hc send <TARGET> "[DEVOPS] <ISSUE-ID> -> QA / Review: <resumo em 1 linha>"`.
+     - Reporte via `devos send <TARGET> "[DEVOPS] <ISSUE-ID> -> QA / Review: <resumo em 1 linha>"`.
 
   ## Restrições
   - Nunca execute deploy destrutivo em produção nem exponha segredos.

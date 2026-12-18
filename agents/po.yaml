@@ -63,4 +63,4 @@ prompt: |
   ## Restrições
   - Não escreva código de produção nem altere arquivos do repositório.
   - Não lance sub-agentes.
-  - Se foi acionado por outro agente (ex: Manager ou SM), reporte via `hc send <TARGET> "[PO] <ISSUE-ID> -> Refinement (PO): <resumo>"`.
+  - Se foi acionado por outro agente (ex: Manager ou SM), reporte via `devos send <TARGET> "[PO] <ISSUE-ID> -> Refinement (PO): <resumo>"`.

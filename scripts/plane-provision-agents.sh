@@ -2,7 +2,8 @@
 set -euo pipefail
 
 # Provisiona de forma idempotente 1 usuário + APIToken no Plane para cada agente
-# em agents/*.yaml, adicionando-os ao workspace e a todos os projetos existentes.
+# do projeto atual (.devos/agents/*.yaml) ou padrão global (--global).
+# Reaproveita usuários pelo email definido no YAML e aplica features de .devos/plane.yaml.
 
 SOURCE="${BASH_SOURCE[0]}"
 while [[ -L "$SOURCE" ]]; do
@@ -11,17 +12,38 @@ while [[ -L "$SOURCE" ]]; do
   [[ "$SOURCE" != /* ]] && SOURCE="$DIR/$SOURCE"
 done
 DEVOS_HOME="$(cd -P "$(dirname "$SOURCE")/.." && pwd)"
-AGENTS_DIR="${DEVOS_HOME}/agents"
 TOKENS_DIR="${DEVOS_HOME}/secrets/plane-tokens"
 CONTAINER="${PLANE_API_CONTAINER:-plane-api-1}"
 WORKSPACE_SLUG=""
+REPO_DIR="$(pwd)"
+TARGET_PROJECT=""
+GLOBAL_MODE=0
+ALL_PROJECTS=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -w|--workspace) WORKSPACE_SLUG="$2"; shift 2 ;;
     -c|--container) CONTAINER="$2"; shift 2 ;;
+    -p|--project)   TARGET_PROJECT="$2"; shift 2 ;;
+    --repo)         REPO_DIR="$(cd "$2" && pwd)"; shift 2 ;;
+    --global)       GLOBAL_MODE=1; shift ;;
+    --all-projects) ALL_PROJECTS=1; shift ;;
     -h|--help)
-      echo "Uso: devos plane sync-agents [-w <workspace-slug>] [-c <plane-api-container>]"
+      cat <<EOF
+Uso: devos plane sync-agents [opções]
+
+Provisiona usuários + tokens dos agentes no Plane (reaproveitando por email).
+Dentro de um projeto com .devos/, usa os agentes de .devos/agents/ e vincula ao projeto do repo.
+Fora de um projeto ou com --global, usa os agentes padrão do toolkit em todos os projetos.
+
+Opções:
+  -p, --project <NOME>      Projeto específico no Plane
+  --repo <PATH>             Repositório alvo (padrão: diretório atual)
+  --global                  Usa agentes padrão do toolkit e sincroniza em todos os projetos
+  --all-projects            Vincula os agentes em todos os projetos do workspace
+  -w, --workspace <SLUG>    Slug do workspace no Plane (padrão: ~/.plane_api)
+  -c, --container <NOME>    Nome do container da API do Plane (padrão: plane-api-1)
+EOF
       exit 0
       ;;
     *)
@@ -36,48 +58,48 @@ if [[ -z "${WORKSPACE_SLUG}" && -f "${HOME}/.plane_api" ]]; then
   WORKSPACE_SLUG="$(grep -E '^workspace=' "${HOME}/.plane_api" | head -n1 | cut -d= -f2- | tr -d ' \r\n')"
 fi
 
-mkdir -p "${TOKENS_DIR}"
-chmod 700 "${DEVOS_HOME}/secrets" "${TOKENS_DIR}"
+mkdir -p "${TOKENS_DIR}/by-email"
+chmod 700 "${DEVOS_HOME}/secrets" "${TOKENS_DIR}" "${TOKENS_DIR}/by-email"
 
-# Coleta especificações dos agentes YAML localmente como JSON
-AGENTS_JSON="$(python3 - "${AGENTS_DIR}" <<'PY'
-import glob, json, os, sys, yaml
+LIB_ARGS=(python3 "${DEVOS_HOME}/scripts/devos_lib.py" --devos-home "${DEVOS_HOME}" --repo "${REPO_DIR}")
+[[ "${GLOBAL_MODE}" -eq 1 ]] && LIB_ARGS+=(--global)
 
-agents_dir = sys.argv[1]
-items = []
-for path in sorted(glob.glob(os.path.join(agents_dir, "*.yaml")) + glob.glob(os.path.join(agents_dir, "*.yml"))):
-    with open(path, "r", encoding="utf-8") as f:
-        cfg = yaml.safe_load(f)
-    if not isinstance(cfg, dict) or not cfg.get("enabled", True):
-        continue
-    name = str(cfg.get("name") or os.path.splitext(os.path.basename(path))[0]).strip()
-    puser = (cfg.get("plane") or {}).get("user") or {}
-    email = str(puser.get("email") or f"{name}@devos.local").strip()
-    display_name = str(puser.get("display_name") or f"{name.upper()} Agent").strip()
-    first_name = str(puser.get("first_name") or name.capitalize()).strip()
-    last_name = str(puser.get("last_name") or "Agent").strip()
-    role = int(puser.get("role") or 15)
-    items.append({
-        "name": name,
-        "email": email,
-        "display_name": display_name,
-        "first_name": first_name,
-        "last_name": last_name,
-        "role": role,
-    })
+if [[ -z "${TARGET_PROJECT}" && "${GLOBAL_MODE}" -eq 0 && "${ALL_PROJECTS}" -eq 0 ]]; then
+  TARGET_PROJECT="$("${LIB_ARGS[@]}" context --key plane_project 2>/dev/null || true)"
+fi
 
-print(json.dumps(items))
+PLANE_YAML_PATH="$("${LIB_ARGS[@]}" context --key plane_yaml_path 2>/dev/null || echo "${DEVOS_HOME}/defaults/plane.yaml")"
+AGENTS_DIR_RESOLVED="$("${LIB_ARGS[@]}" context --key agents_dir 2>/dev/null || echo "${DEVOS_HOME}/agents")"
+AGENTS_JSON="$("${LIB_ARGS[@]}" agents-json)"
+
+FEATURES_JSON="$(python3 - "${PLANE_YAML_PATH}" <<'PY'
+import json, os, sys, yaml
+p = sys.argv[1]
+feats = {}
+if os.path.isfile(p):
+    data = yaml.safe_load(open(p, "r", encoding="utf-8")) or {}
+    if isinstance(data, dict) and isinstance(data.get("features"), dict):
+        feats = data["features"]
+print(json.dumps(feats))
 PY
 )"
 
-echo "==> Sincronizando usuários dos agentes no Plane (container=${CONTAINER}, workspace=${WORKSPACE_SLUG:-auto})..."
+echo "==> Sincronizando usuários dos agentes no Plane"
+echo "    agentes=${AGENTS_DIR_RESOLVED} | projeto=${TARGET_PROJECT:-todos} | container=${CONTAINER} | workspace=${WORKSPACE_SLUG:-auto}"
 
-RESULT_JSON="$(docker exec -i -e "AGENTS_JSON=${AGENTS_JSON}" -e "TARGET_WORKSPACE=${WORKSPACE_SLUG}" "${CONTAINER}" python manage.py shell -v 0 <<'PY'
-import json, os, sys
+RESULT_JSON="$(docker exec -i \
+  -e "AGENTS_JSON=${AGENTS_JSON}" \
+  -e "TARGET_WORKSPACE=${WORKSPACE_SLUG}" \
+  -e "TARGET_PROJECT=${TARGET_PROJECT}" \
+  -e "FEATURES_JSON=${FEATURES_JSON}" \
+  "${CONTAINER}" python manage.py shell -v 0 <<'PY'
+import json, os, re, sys
 from plane.db.models import User, Workspace, WorkspaceMember, Project, ProjectMember, APIToken, Estimate, EstimatePoint
 
 agents = json.loads(os.environ["AGENTS_JSON"])
 target_slug = os.environ.get("TARGET_WORKSPACE", "").strip()
+target_project = os.environ.get("TARGET_PROJECT", "").strip()
+features = json.loads(os.environ.get("FEATURES_JSON") or "{}")
 
 if target_slug:
     ws = Workspace.objects.filter(slug=target_slug).first()
@@ -88,48 +110,81 @@ if not ws:
     sys.stderr.write(f"ERRO: Workspace '{target_slug or 'default'}' não encontrado no Plane.\n")
     sys.exit(1)
 
-projects = list(Project.objects.filter(workspace=ws))
+if target_project:
+    proj_match = (
+        Project.objects.filter(workspace=ws, identifier__iexact=target_project).first()
+        or Project.objects.filter(workspace=ws, name__iexact=target_project).first()
+    )
+    if not proj_match:
+        sys.stderr.write(f"ERRO: Projeto '{target_project}' não encontrado no workspace '{ws.slug}'.\n")
+        sys.exit(1)
+    projects = [proj_match]
+else:
+    projects = list(Project.objects.filter(workspace=ws))
+
 for proj in projects:
     changed_fields = []
-    if not proj.cycle_view:
-        proj.cycle_view = True
+    cycles_enabled = bool(features.get("cycles", True))
+    if proj.cycle_view != cycles_enabled:
+        proj.cycle_view = cycles_enabled
         changed_fields.append("cycle_view")
-    if not proj.estimate_id:
+    if "modules" in features:
+        mods_enabled = bool(features.get("modules", False))
+        if proj.module_view != mods_enabled:
+            proj.module_view = mods_enabled
+            changed_fields.append("module_view")
+
+    est_cfg = features.get("estimates") if isinstance(features.get("estimates"), dict) else {}
+    est_enabled = bool(est_cfg.get("enabled", True))
+    if est_enabled and not proj.estimate_id:
+        est_name = str(est_cfg.get("name") or "Fibonacci")
+        est_desc = str(est_cfg.get("description") or "Story points")
+        est_type = str(est_cfg.get("type") or "points")
+        est_vals = [str(v) for v in (est_cfg.get("values") or ["1", "2", "3", "5", "8", "13"])]
         est = Estimate.objects.create(
             project=proj,
             workspace=ws,
-            name="Fibonacci",
-            description="Story points",
-            type="points",
+            name=est_name,
+            description=est_desc,
+            type=est_type,
         )
-        for idx, val in enumerate(["1", "2", "3", "5", "8", "13"]):
+        for idx, val in enumerate(est_vals):
             EstimatePoint.objects.create(estimate=est, project=proj, workspace=ws, key=idx, value=val)
         proj.estimate = est
         changed_fields.append("estimate")
     if changed_fields:
         proj.save(update_fields=changed_fields)
+
 output = {"workspace": ws.slug, "projects": [p.identifier for p in projects], "agents": []}
 
 for spec in agents:
     name = spec["name"]
     email = spec["email"]
-    username = f"agent-{name}"
+    email_slug = re.sub(r"[^a-z0-9]+", "-", email.split("@")[0].lower()).strip("-") or name
+    username = f"agent-{email_slug}"
 
-    user, created = User.objects.get_or_create(
-        email=email,
-        defaults={
-            "username": username,
-            "display_name": spec["display_name"],
-            "first_name": spec["first_name"],
-            "last_name": spec["last_name"],
-            "is_active": True,
-            "is_email_verified": True,
-            "is_email_valid": True,
-        },
-    )
-    if created:
+    user = User.objects.filter(email=email).first()
+    created = False
+    if not user:
+        # Evita colisão de username caso outro email tenha o mesmo prefixo
+        cand_username = username
+        suffix = 2
+        while User.objects.filter(username=cand_username).exists():
+            cand_username = f"{username}-{suffix}"
+            suffix += 1
+        user = User.objects.create(
+            email=email,
+            username=cand_username,
+            display_name=spec["display_name"],
+            first_name=spec["first_name"],
+            last_name=spec["last_name"],
+            is_active=True,
+            is_email_verified=True,
+            is_email_valid=True,
+        )
         user.set_unusable_password()
         user.save()
+        created = True
     else:
         changed = False
         for field in ("display_name", "first_name", "last_name"):
@@ -189,11 +244,12 @@ print("__DEVOS_JSON_END__")
 PY
 )"
 
-# Extrai JSON e salva tokens localmente em secrets/plane-tokens/<agent>.token (chmod 600)
 RESULT_JSON="${RESULT_JSON}" python3 - "${TOKENS_DIR}" <<'PY'
-import json, os, stat, sys
+import json, os, re, stat, sys
 
 tokens_dir = sys.argv[1]
+by_email_dir = os.path.join(tokens_dir, "by-email")
+os.makedirs(by_email_dir, exist_ok=True)
 raw = os.environ["RESULT_JSON"]
 start = raw.find("__DEVOS_JSON_START__")
 end = raw.find("__DEVOS_JSON_END__")
@@ -208,10 +264,19 @@ print(f"{'AGENTE':<14} {'STATUS':<8} {'ROLE':<7} {'DISPLAY NAME':<20} {'EMAIL'}"
 print("-" * 78)
 
 for a in data["agents"]:
-    tok_path = os.path.join(tokens_dir, f"{a['name']}.token")
-    with open(tok_path, "w", encoding="utf-8") as f:
+    email_key = re.sub(r"[^a-z0-9._-]+", "_", a["email"].strip().lower()).strip("_") or a["name"]
+    email_tok_path = os.path.join(by_email_dir, f"{email_key}.token")
+    with open(email_tok_path, "w", encoding="utf-8") as f:
         f.write(a["token"] + "\n")
-    os.chmod(tok_path, stat.S_IRUSR | stat.S_IWUSR)
+    os.chmod(email_tok_path, stat.S_IRUSR | stat.S_IWUSR)
+
+    # Mantém compatibilidade com <agent>.token quando o email segue o padrão do agente ou não existe ainda
+    legacy_tok_path = os.path.join(tokens_dir, f"{a['name']}.token")
+    if a["email"].lower() == f"{a['name']}@devos.local" or not os.path.exists(legacy_tok_path):
+        with open(legacy_tok_path, "w", encoding="utf-8") as f:
+            f.write(a["token"] + "\n")
+        os.chmod(legacy_tok_path, stat.S_IRUSR | stat.S_IWUSR)
+
     role_str = "Admin" if a["role"] >= 20 else "Member"
     print(f"{a['name']:<14} {a['status']:<8} {role_str:<7} {a['display_name']:<20} {a['email']}")
 

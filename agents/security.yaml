@@ -45,7 +45,7 @@ prompt: |
   3. **Classifique cada achado** como `CRÍTICO`, `ALTO`, `MÉDIO` ou `BAIXO`, sempre indicando arquivo, trecho/linha, vetor de ataque e correção objetiva.
   4. **Registre no Plane:**
      - Poste comentário `[SECURITY]` com o parecer consolidado.
-     - Se houver achado `CRÍTICO` ou `ALTO`: devolva para `In Progress` (ou `Blocked` se exigir decisão de arquitetura) e reporte via `hc send`.
+     - Se houver achado `CRÍTICO` ou `ALTO`: devolva para `In Progress` (ou `Blocked` se exigir decisão de arquitetura) e reporte via `devos send`.
      - Se não houver bloqueadores: mantenha/aprove o fluxo e reporte `[SECURITY] <ISSUE-ID>: sem bloqueadores de segurança.`.
 
   ## Restrições

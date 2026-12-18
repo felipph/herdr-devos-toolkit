@@ -9,263 +9,85 @@ while [[ -L "$SOURCE" ]]; do
   [[ "$SOURCE" != /* ]] && SOURCE="$DIR/$SOURCE"
 done
 DEVOS_HOME="$(cd -P "$(dirname "$SOURCE")/.." && pwd)"
-AGENTS_DIR="${DEVOS_HOME}/agents"
+DEVOS_LIB="${DEVOS_HOME}/scripts/devos_lib.py"
+HERDR_RT="${DEVOS_HOME}/scripts/herdr_runtime.py"
 
 usage() {
   cat <<EOF
-devos — Orquestrador semi-automático entre Plane e Herdr (herdr-dev-os)
+devos — Orquestrador por projeto entre Plane e Herdr (TUI 'herdr' e GUI 'hc'/'herdr-app')
 
 Comandos:
-  devos manager [--repo <PATH>] [--attach] [--fallback]
-                                                 Abre/foca o agente gerente numa aba do Herdr (ou --attach no terminal atual)
-  devos run <ISSUE-ID> [opções]                  Lê o estado do card no Plane e sobe o agente correspondente
-    --role <nome>                                Força um agente específico de agents/<nome>.yaml
+  devos init [-p "<PROJETO>"] [opções]           Inicializa ou migra o projeto atual para .devos/
+  devos manager [--repo <PATH>] [--attach] [--fallback] [--runtime <auto|herdr|hc>]
+                                                 Abre/foca o agente gerente do projeto
+  devos run <ISSUE-ID> [opções]                  Lê o estado do card no Plane e sobe o agente do projeto
+    --role <nome>                                Força um agente específico de .devos/agents/<nome>.yaml
     --repo <PATH>                                Caminho do repositório alvo (padrão: diretório atual)
     --fallback                                   Inicia diretamente no runner/modelo de fallback do agente
-    --attach                                     Conecta no terminal do agente logo após subir
-    --no-pane                                    Não abre pane dividido no Herdr GUI (apenas background)
-  devos fallback <terminal> [opções]             Encerra um terminal sem créditos e reativa no fallback preservando CWD/worktree
+    --attach                                     Conecta/foca no terminal do agente logo após subir
+    --no-pane                                    Não divide pane (executa em background/aba sem foco)
+    --runtime <auto|herdr|hc>                    Força backend Herdr TUI ('herdr') ou Core/GUI ('hc')
+  devos fallback <terminal> [opções]             Encerra agente sem créditos e reativa no fallback preservando CWD/worktree
     --role <nome>                                Sobrescreve o papel inferido do terminal
     --issue <ID>                                 Sobrescreve o ID da issue inferido do terminal
     --prompt "<texto>"                           Instrução extra anexada ao prompt de retomada
-    --attach                                     Conecta no terminal logo após reativar
-    --no-pane                                    Não abre pane dividido no Herdr GUI
-    --force                                      Permite reativar mesmo se o terminal já estiver em fallback
-  devos check-credits <terminal> [--json]        Verifica se o terminal exibiu erro de créditos/cota (exit 42 se sem créditos)
-  devos watch                                    Abre em panes divididos no Herdr todos os agentes ativos sem pane
-  devos agents <ls|reload>                       Lista os agentes YAML configurados (com fallback) ou recompila pro Herdr
-  devos wait <terminal> [opções]                 Aguarda terminal concluir o turno (exit 42 se detectar falta de créditos)
+    --attach                                     Conecta/foca logo após reativar
+    --no-pane                                    Não abre pane dividido
+    --force                                      Permite reativar mesmo se já estiver em fallback
+  devos check-credits <terminal> [--json]        Verifica erro de créditos/cota no terminal (exit 42 se sem créditos)
+  devos wait <terminal> [opções]                 Aguarda turno / mudança no Plane (exit 42 se sem créditos)
     --issue <ID>                                 Também detecta mudança de estado do card no Plane
     --timeout <S>                                Tempo máximo em segundos (padrão: 300)
     --auto-fallback                              Reativa automaticamente no fallback se detectar falta de créditos
+  devos ps | ls                                  Lista agentes/terminais ativos (Herdr TUI ou hc)
+  devos send <target> "<mensagem>"               Envia mensagem para um agente/pane (compatível com Herdr TUI e hc)
+  devos read <target> [--lines N]                Lê saída recente do terminal/pane (Herdr TUI ou hc)
+  devos kill <target>                            Encerra e limpa agente/pane (Herdr TUI ou hc)
+  devos watch                                    Sincroniza panes no Herdr GUI ou lista panes ativos no Herdr TUI
+  devos agents <ls|reload> [--repo <P>] [--global]
+                                                 Lista ou recompila agentes do projeto (.devos/agents) ou globais
+  devos skills <ls|sync> [--repo <P>] [--global] Lista ou sincroniza skills do projeto (.devos/skills.yaml -> .agents/skills)
+  devos plane <up|down|status|logs|sync-agents|pull|diff|apply|show>
+                                                 Gerencia o Plane: importa estrutura existente ('pull'), mostra diff ('diff')
+                                                 e aplica alterações de .devos/plane.yaml com confirmação explícita ('apply')
   devos memory <status|search|setup>             Consulta e gerencia a memória persistente (ai-memory)
   devos board [PROJECT]                          Lista cards do projeto no Plane
-  devos plane <up|down|status|logs|sync-agents>  Gerencia o Plane e provisiona usuários dos agentes
+  devos runtime [--repo <PATH>]                  Exibe runtime detectado (herdr/hc) e contexto do projeto atual
 EOF
   exit 1
 }
 
-read_devos_toml() {
+read_ctx_key() {
   local repo_dir="$1"
   local key="$2"
-  local toml="${repo_dir}/.devos.toml"
-  [[ ! -f "$toml" ]] && return 0
-  python3 - "$toml" "$key" <<'PY'
-import sys, tomllib
-path, key = sys.argv[1], sys.argv[2]
-with open(path, "rb") as f:
-    data = tomllib.load(f)
-cur = data
-for part in key.split("."):
-    cur = cur.get(part, "") if isinstance(cur, dict) else ""
-print(cur if isinstance(cur, str) else "")
-PY
+  python3 "${DEVOS_LIB}" --devos-home "${DEVOS_HOME}" --repo "${repo_dir}" context --key "${key}" 2>/dev/null || true
 }
 
-resolve_agent_from_yaml() {
-  local mode="$1"      # "by-state" ou "by-name"
-  local query="$2"
-  python3 - "${AGENTS_DIR}" "${mode}" "${query}" <<'PY'
-import glob, os, sys, yaml
-
-agents_dir, mode, query = sys.argv[1:4]
-q_lower = query.strip().lower()
-
-yaml_files = sorted(
-    glob.glob(os.path.join(agents_dir, "*.yaml"))
-    + glob.glob(os.path.join(agents_dir, "*.yml"))
-)
-
-for path in yaml_files:
-    with open(path, "r", encoding="utf-8") as f:
-        cfg = yaml.safe_load(f)
-    if not isinstance(cfg, dict) or not cfg.get("enabled", True):
-        continue
-
-    name = str(cfg.get("name") or os.path.splitext(os.path.basename(path))[0]).strip()
-    ws_mode = str((cfg.get("workspace") or {}).get("mode", "repo")).strip()
-    runner = cfg.get("runner") or {}
-    fb = runner.get("fallback")
-    has_fb = "1" if isinstance(fb, dict) and (str(fb.get("command") or "").strip() or str(fb.get("model") or "").strip()) else "0"
-    fb_cmd = ""
-    fb_model = ""
-    if has_fb == "1":
-        fb_cmd_raw = str(fb.get("command") or "").strip()
-        primary_cmd = str(runner.get("command") or "").strip()
-        fb_cmd = fb_cmd_raw or primary_cmd
-        fb_model_raw = str(fb.get("model") or "").strip()
-        if fb_model_raw:
-            fb_model = fb_model_raw
-        elif not fb_cmd_raw or fb_cmd_raw == primary_cmd:
-            fb_model = str(runner.get("model") or "").strip()
-        else:
-            fb_model = "(default)"
-
-    if mode == "by-name" and name.lower() == q_lower:
-        print(f"{name}\t{ws_mode}\t{has_fb}\t{fb_cmd}\t{fb_model}")
-        sys.exit(0)
-
-    if mode == "by-state":
-        triggers = (cfg.get("plane") or {}).get("triggers") or []
-        for t in triggers:
-            if str(t).strip().lower() == q_lower:
-                print(f"{name}\t{ws_mode}\t{has_fb}\t{fb_cmd}\t{fb_model}")
-                sys.exit(0)
-
-sys.exit(1)
-PY
+resolve_runtime() {
+  local preferred="${1:-auto}"
+  local repo_dir="${2:-$(pwd)}"
+  if [[ "${preferred}" == "auto" ]]; then
+    local cfg_rt
+    cfg_rt="$(read_ctx_key "${repo_dir}" "runtime.backend")"
+    [[ -n "${cfg_rt}" ]] && preferred="${cfg_rt}"
+  fi
+  python3 "${HERDR_RT}" --runtime "${preferred}" detect
 }
 
-detect_credit_exhaustion() {
-  local target_name="$1"
-  local output_json="${2:-0}"
-  python3 - "${target_name}" "${output_json}" <<'PY'
-import json, re, subprocess, sys
-
-target = sys.argv[1]
-as_json = sys.argv[2] == "1"
-
-ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]|\x1b\][^\x07]*\x07")
-BUSY_TOKENS = ("ctrl+c to stop", "Thinking", "Running", "Generating", "Waiting", "Retrying in")
-CODE_LINE_RE = re.compile(r"^\s*([+\-]{1,3}\s|//|/\*|\*|#\s|def\s+test_|it\(|test\(|assert\b|expect\(|@Test\b)")
-CREDIT_PATTERNS = [
-    (re.compile(r"\b(out of credits|no credits( left| remaining)?|insufficient[_\s-]credits?|credit balance (is )?(too low|exhausted|empty|zero)|credits? exhausted|ran out of credits|sem cr[eé]ditos|cr[eé]ditos esgotados)\b", re.I), "out_of_credits"),
-    (re.compile(r"\b(usage limit( reached| exceeded)?|hit (your |the )?(usage |plan |monthly |spending |credit )?limit|reached (your |the )?(usage |plan |monthly |spending |credit )?limit|monthly (usage |spend )?limit|spend(ing)? limit( reached| exceeded)?|plan limit( reached| exceeded)?|free tier limit|fast requests? limit|limite de uso)\b", re.I), "usage_limit"),
-    (re.compile(r"\b(insufficient_quota|quota[_\s-]exceeded|exceeded (your )?(current )?quota|resource_exhausted|out of quota|cota excedida)\b", re.I), "quota_exceeded"),
-    (re.compile(r"\b(payment required|billing (hard )?limit|402 payment required|http\s*402|status[:\s]+402|upgrade your plan|enable usage[- ]based pricing|switch to usage[- ]based)\b", re.I), "billing_limit"),
-    (re.compile(r"\b(rate[_\s-]limit[_\s-](exceeded|reached|error)|too many requests|http\s*429|status[:\s]+429|error[:\s]+429)\b", re.I), "rate_limit"),
-]
-
-info_res = subprocess.run(["hc", "get", target, "--json"], capture_output=True, text=True)
-if info_res.returncode != 0:
-    msg = f"Terminal '{target}' não encontrado."
-    if as_json:
-        print(json.dumps({"terminal": target, "found": False, "credit_exhausted": False, "error": msg}))
-    else:
-        print(msg, file=sys.stderr)
-    sys.exit(1)
-
-info = json.loads(info_res.stdout)
-state = info.get("state", "")
-status = info.get("status")
-labels = info.get("labels") or {}
-is_fallback = str(labels.get("devos_fallback") or "0") == "1"
-
-scr_res = subprocess.run(["hc", "read", target, "--lines", "40"], capture_output=True, text=True)
-raw_text = ANSI_RE.sub("", scr_res.stdout or "")
-lines = [ln for ln in raw_text.splitlines() if ln.strip()]
-tail_busy = "\n".join(lines[-12:])
-busy = (state == "live") and (status not in ("error", "blocked")) and any(tok in tail_busy for tok in BUSY_TOKENS)
-
-matched_reason = ""
-matched_line = ""
-if not busy:
-    for ln in reversed(lines[-35:]):
-        if CODE_LINE_RE.match(ln):
-            continue
-        for pat, reason in CREDIT_PATTERNS:
-            if pat.search(ln):
-                matched_reason = reason
-                matched_line = ln.strip()[:200]
-                break
-        if matched_reason:
-            break
-
-exhausted = bool(matched_reason)
-payload = {
-    "terminal": target,
-    "found": True,
-    "state": state,
-    "status": status,
-    "busy": busy,
-    "is_fallback": is_fallback,
-    "credit_exhausted": exhausted,
-    "reason": matched_reason,
-    "matched_line": matched_line,
+resolve_agent_json() {
+  local repo_dir="$1"
+  local mode="$2"
+  local query="$3"
+  python3 "${DEVOS_LIB}" --devos-home "${DEVOS_HOME}" --repo "${repo_dir}" resolve-agent "${mode}" "${query}" --json
 }
 
-if as_json:
-    print(json.dumps(payload, ensure_ascii=False))
-else:
-    if exhausted:
-        fb_note = " (JÁ em fallback)" if is_fallback else " (use: devos fallback " + target + ")"
-        print(f"{target}: credit_exhausted reason={matched_reason}{fb_note}")
-        print(f"  evidência: {matched_line}")
-    else:
-        print(f"{target}: ok (state={state}, status={status}, fallback={'sim' if is_fallback else 'não'})")
-
-sys.exit(42 if exhausted else 0)
-PY
-}
-
-herdr_attach_pane() {
-  local target_name="$1"
-  local mode="${2:-auto}"    # tab | auto | right | down
-  command -v herdr-app >/dev/null 2>&1 || return 0
-  herdr-app status >/dev/null 2>&1 || return 0
-
-  python3 - "${target_name}" "${mode}" <<'PY'
-import json, subprocess, sys
-
-target_name, mode = sys.argv[1], sys.argv[2]
-
-def run_json(cmd):
-    r = subprocess.run(cmd, capture_output=True, text=True)
-    if r.returncode != 0:
-        return None
-    try:
-        return json.loads(r.stdout)
-    except Exception:
-        return None
-
-info = run_json(["hc", "get", target_name, "--json"])
-if not info or info.get("state") != "live":
-    sys.exit(0)
-term_id = info.get("address") or target_name
-
-layout = run_json(["herdr-app", "ls"])
-if not layout:
-    sys.exit(0)
-
-# Mapeia terminais já visíveis em panes e encontra a aba do manager (se existir)
-pane_terms = set()
-manager_tab_terms = []
-for sp in layout.get("spaces") or []:
-    for tab in sp.get("tabs") or []:
-        tlist = tab.get("terminals") or []
-        names = [(t.get("terminal"), t.get("name") or "") for t in tlist]
-        for tid, _ in names:
-            if tid:
-                pane_terms.add(tid)
-        if any(n.startswith("manager-") for _, n in names):
-            manager_tab_terms = [tid for tid, _ in names if tid]
-
-if term_id in pane_terms:
-    if mode == "tab":
-        subprocess.run(["herdr-app", "do", "agent.focus", "--terminal", term_id], capture_output=True)
-    sys.exit(0)
-
-if mode == "tab":
-    subprocess.run(["herdr-app", "do", "terminal.keep", "--terminal", term_id, "--place", "tab"], capture_output=True)
-    subprocess.run(["herdr-app", "do", "agent.focus", "--terminal", term_id], capture_output=True)
-    sys.exit(0)
-
-# Modo worker (auto/right/down): divide o painel ao lado do manager (se aberto)
-if manager_tab_terms:
-    if len(manager_tab_terms) == 1:
-        anchor = manager_tab_terms[0]
-        place = "right" if mode == "auto" else mode
-    else:
-        anchor = manager_tab_terms[-1]
-        place = "down" if mode == "auto" else mode
-    subprocess.run(["herdr-app", "do", "agent.focus", "--terminal", anchor], capture_output=True)
-    subprocess.run(["herdr-app", "do", "terminal.keep", "--terminal", term_id, "--place", place], capture_output=True)
-    # Devolve o foco ao manager para o usuário continuar digitando sem interrupção
-    subprocess.run(["herdr-app", "do", "agent.focus", "--terminal", manager_tab_terms[0]], capture_output=True)
-else:
-    place = "right" if mode == "auto" else mode
-    subprocess.run(["herdr-app", "do", "terminal.keep", "--terminal", term_id, "--place", place], capture_output=True)
-PY
+ensure_compiled_template() {
+  local repo_dir="$1"
+  local tpl_path="$2"
+  if [[ ! -f "${tpl_path}" ]]; then
+    echo "==> Compilando templates do projeto automaticamente..."
+    python3 "${DEVOS_LIB}" --devos-home "${DEVOS_HOME}" --repo "${repo_dir}" compile >/dev/null
+  fi
 }
 
 [[ $# -lt 1 ]] && usage
@@ -273,107 +95,288 @@ SUBCMD="$1"
 shift
 
 case "${SUBCMD}" in
+  init)
+    exec "${DEVOS_HOME}/scripts/devos-init.sh" "$@"
+    ;;
+
+  runtime)
+    REPO_DIR="$(pwd)"
+    PREFERRED_RT="auto"
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --repo)    REPO_DIR="$(cd "$2" && pwd)"; shift 2 ;;
+        --runtime) PREFERRED_RT="$2"; shift 2 ;;
+        *)         echo "Opção desconhecida: $1" >&2; exit 1 ;;
+      esac
+    done
+    RT="$(resolve_runtime "${PREFERRED_RT}" "${REPO_DIR}")"
+    echo "Runtime: ${RT}"
+    python3 "${DEVOS_LIB}" --devos-home "${DEVOS_HOME}" --repo "${REPO_DIR}" context
+    ;;
+
   plane)
     ACTION="${1:-status}"
     shift || true
     case "${ACTION}" in
-      up)          docker compose -f "${DEVOS_HOME}/plane/docker-compose.yml" --env-file "${DEVOS_HOME}/plane/.env" up -d "$@" ;;
-      down)        docker compose -f "${DEVOS_HOME}/plane/docker-compose.yml" --env-file "${DEVOS_HOME}/plane/.env" down "$@" ;;
-      status)      docker compose -f "${DEVOS_HOME}/plane/docker-compose.yml" --env-file "${DEVOS_HOME}/plane/.env" ps "$@" ;;
-      logs)        docker compose -f "${DEVOS_HOME}/plane/docker-compose.yml" --env-file "${DEVOS_HOME}/plane/.env" logs -f --tail=100 "$@" ;;
-      sync-agents) "${DEVOS_HOME}/scripts/plane-provision-agents.sh" "$@" ;;
-      *)           echo "Uso: devos plane <up|down|status|logs|sync-agents>" >&2; exit 1 ;;
+      up)             docker compose -f "${DEVOS_HOME}/plane/docker-compose.yml" --env-file "${DEVOS_HOME}/plane/.env" up -d "$@" ;;
+      down)           docker compose -f "${DEVOS_HOME}/plane/docker-compose.yml" --env-file "${DEVOS_HOME}/plane/.env" down "$@" ;;
+      status)         docker compose -f "${DEVOS_HOME}/plane/docker-compose.yml" --env-file "${DEVOS_HOME}/plane/.env" ps "$@" ;;
+      logs)           docker compose -f "${DEVOS_HOME}/plane/docker-compose.yml" --env-file "${DEVOS_HOME}/plane/.env" logs -f --tail=100 "$@" ;;
+      sync-agents)    "${DEVOS_HOME}/scripts/plane-provision-agents.sh" "$@" ;;
+      apply|sync-structure|diff)
+        REPO_DIR="$(pwd)"
+        PROJ_ARG=""
+        GLOBAL_FLAG=()
+        EXTRA_FLAGS=()
+        [[ "${ACTION}" == "diff" ]] && EXTRA_FLAGS+=(--dry-run)
+        while [[ $# -gt 0 ]]; do
+          case "$1" in
+            --repo)       REPO_DIR="$(cd "$2" && pwd)"; shift 2 ;;
+            -p|--project) PROJ_ARG="$2"; shift 2 ;;
+            --global)     GLOBAL_FLAG=(--global); shift ;;
+            --dry-run|--plan) EXTRA_FLAGS+=(--dry-run); shift ;;
+            -y|--yes)     EXTRA_FLAGS+=(--yes); shift ;;
+            *)            echo "Opção desconhecida: $1" >&2; exit 1 ;;
+          esac
+        done
+        APPLY_CMD=(python3 "${DEVOS_LIB}" --devos-home "${DEVOS_HOME}" --repo "${REPO_DIR}" "${GLOBAL_FLAG[@]}" plane-apply "${EXTRA_FLAGS[@]}")
+        [[ -n "${PROJ_ARG}" ]] && APPLY_CMD+=(-p "${PROJ_ARG}")
+        "${APPLY_CMD[@]}"
+        ;;
+      pull|import)
+        REPO_DIR="$(pwd)"
+        PROJ_ARG=""
+        EXTRA_FLAGS=()
+        while [[ $# -gt 0 ]]; do
+          case "$1" in
+            --repo)       REPO_DIR="$(cd "$2" && pwd)"; shift 2 ;;
+            -p|--project) PROJ_ARG="$2"; shift 2 ;;
+            -y|--yes)     EXTRA_FLAGS+=(--yes); shift ;;
+            *)            echo "Opção desconhecida: $1" >&2; exit 1 ;;
+          esac
+        done
+        PULL_CMD=(python3 "${DEVOS_LIB}" --devos-home "${DEVOS_HOME}" --repo "${REPO_DIR}" plane-pull "${EXTRA_FLAGS[@]}")
+        [[ -n "${PROJ_ARG}" ]] && PULL_CMD+=(-p "${PROJ_ARG}")
+        "${PULL_CMD[@]}"
+        ;;
+      show)
+        REPO_DIR="$(pwd)"
+        GLOBAL_FLAG=()
+        while [[ $# -gt 0 ]]; do
+          case "$1" in
+            --repo)   REPO_DIR="$(cd "$2" && pwd)"; shift 2 ;;
+            --global) GLOBAL_FLAG=(--global); shift ;;
+            *)        echo "Opção desconhecida: $1" >&2; exit 1 ;;
+          esac
+        done
+        python3 "${DEVOS_LIB}" --devos-home "${DEVOS_HOME}" --repo "${REPO_DIR}" "${GLOBAL_FLAG[@]}" plane-show
+        ;;
+      *)
+        echo "Uso: devos plane <up|down|status|logs|sync-agents|pull|diff|apply|show>" >&2
+        exit 1
+        ;;
     esac
     ;;
 
   agents)
     ACTION="${1:-ls}"
+    shift || true
+    REPO_DIR="$(pwd)"
+    GLOBAL_FLAG=()
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --repo)   REPO_DIR="$(cd "$2" && pwd)"; shift 2 ;;
+        --global) GLOBAL_FLAG=(--global); shift ;;
+        *)        echo "Opção desconhecida: $1" >&2; exit 1 ;;
+      esac
+    done
     case "${ACTION}" in
       ls)
-        python3 - "${AGENTS_DIR}" "${DEVOS_HOME}/secrets/plane-tokens" <<'PY'
-import glob, os, sys, yaml
-
-agents_dir, tokens_dir = sys.argv[1], sys.argv[2]
-yaml_files = sorted(
-    glob.glob(os.path.join(agents_dir, "*.yaml"))
-    + glob.glob(os.path.join(agents_dir, "*.yml"))
-)
-
-print(f"{'AGENTE':<14} {'ATIVO':<6} {'PRIMARY':<34} {'FALLBACK':<28} {'WS':<9} {'PLANE USER':<28} {'GATILHOS PLANE'}")
-print("-" * 144)
-for path in yaml_files:
-    with open(path, "r", encoding="utf-8") as f:
-        cfg = yaml.safe_load(f)
-    if not isinstance(cfg, dict):
-        continue
-    name = str(cfg.get("name") or os.path.splitext(os.path.basename(path))[0])
-    enabled = "sim" if cfg.get("enabled", True) else "não"
-    runner = cfg.get("runner") or {}
-    cmd_cli = (str(runner.get("command") or "").strip().split() or ["?"])[0]
-    model = str(runner.get("model") or "(default)")
-    primary_col = f"{cmd_cli}/{model}"
-
-    fb = runner.get("fallback")
-    if isinstance(fb, dict) and (str(fb.get("command") or "").strip() or str(fb.get("model") or "").strip()):
-        fb_cmd_raw = str(fb.get("command") or "").strip()
-        fb_cli = (fb_cmd_raw.split()[0] if fb_cmd_raw else cmd_cli)
-        fb_model = str(fb.get("model") or "").strip()
-        if not fb_model:
-            fb_model = model if (not fb_cmd_raw or fb_cmd_raw == str(runner.get("command") or "").strip()) else "(default)"
-        fb_col = f"{fb_cli}/{fb_model}"
-    else:
-        fb_col = "-"
-
-    ws = str((cfg.get("workspace") or {}).get("mode", "repo"))
-    puser = (cfg.get("plane") or {}).get("user") or {}
-    email = str(puser.get("email") or f"{name}@devos.local")
-    has_tok = os.path.isfile(os.path.join(tokens_dir, f"{name}.token"))
-    user_col = f"{email} {'[ok]' if has_tok else '[--]'}"
-    triggers = (cfg.get("plane") or {}).get("triggers") or []
-    trig_str = ", ".join(triggers) if triggers else "(manual / gerente)"
-    print(f"{name:<14} {enabled:<6} {primary_col:<34} {fb_col:<28} {ws:<9} {user_col:<28} {trig_str}")
-PY
+        python3 "${DEVOS_LIB}" --devos-home "${DEVOS_HOME}" --repo "${REPO_DIR}" "${GLOBAL_FLAG[@]}" agents-ls
         ;;
       reload)
-        "${DEVOS_HOME}/scripts/install.sh"
+        if [[ ${#GLOBAL_FLAG[@]} -gt 0 ]]; then
+          "${DEVOS_HOME}/scripts/install.sh" --no-migrate-projects
+        else
+          python3 "${DEVOS_LIB}" --devos-home "${DEVOS_HOME}" --repo "${REPO_DIR}" compile
+        fi
         ;;
       *)
-        echo "Uso: devos agents <ls|reload>" >&2; exit 1
+        echo "Uso: devos agents <ls|reload> [--repo <PATH>] [--global]" >&2
+        exit 1
         ;;
     esac
+    ;;
+
+  skills)
+    ACTION="${1:-ls}"
+    shift || true
+    REPO_DIR="$(pwd)"
+    GLOBAL_FLAG=()
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --repo)   REPO_DIR="$(cd "$2" && pwd)"; shift 2 ;;
+        --global) GLOBAL_FLAG=(--global); shift ;;
+        *)        echo "Opção desconhecida: $1" >&2; exit 1 ;;
+      esac
+    done
+    case "${ACTION}" in
+      ls)
+        python3 "${DEVOS_LIB}" --devos-home "${DEVOS_HOME}" --repo "${REPO_DIR}" "${GLOBAL_FLAG[@]}" skills-ls
+        ;;
+      sync)
+        python3 "${DEVOS_LIB}" --devos-home "${DEVOS_HOME}" --repo "${REPO_DIR}" "${GLOBAL_FLAG[@]}" skills-sync
+        ;;
+      *)
+        echo "Uso: devos skills <ls|sync> [--repo <PATH>] [--global]" >&2
+        exit 1
+        ;;
+    esac
+    ;;
+
+  ps|ls)
+    PREFERRED_RT="auto"
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --runtime) PREFERRED_RT="$2"; shift 2 ;;
+        *)         echo "Opção desconhecida: $1" >&2; exit 1 ;;
+      esac
+    done
+    RT="$(resolve_runtime "${PREFERRED_RT}" "$(pwd)")"
+    python3 "${HERDR_RT}" --runtime "${RT}" ps
+    ;;
+
+  send)
+    [[ $# -lt 2 ]] && { echo "Uso: devos send <target> \"<mensagem>\"" >&2; exit 1; }
+    TARGET="$1"
+    shift
+    MSG="$*"
+    RT="$(resolve_runtime "auto" "$(pwd)")"
+    python3 "${HERDR_RT}" --runtime "${RT}" send "${TARGET}" "${MSG}"
+    ;;
+
+  read)
+    [[ $# -lt 1 ]] && { echo "Uso: devos read <target> [--lines N]" >&2; exit 1; }
+    TARGET="$1"
+    shift
+    LINES=60
+    PREFERRED_RT="auto"
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --lines)   LINES="$2"; shift 2 ;;
+        --runtime) PREFERRED_RT="$2"; shift 2 ;;
+        *)         echo "Opção desconhecida: $1" >&2; exit 1 ;;
+      esac
+    done
+    RT="$(resolve_runtime "${PREFERRED_RT}" "$(pwd)")"
+    python3 "${HERDR_RT}" --runtime "${RT}" read "${TARGET}" --lines "${LINES}"
+    ;;
+
+  kill)
+    [[ $# -lt 1 ]] && { echo "Uso: devos kill <target>" >&2; exit 1; }
+    TARGET="$1"
+    shift
+    PREFERRED_RT="auto"
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --runtime) PREFERRED_RT="$2"; shift 2 ;;
+        *)         echo "Opção desconhecida: $1" >&2; exit 1 ;;
+      esac
+    done
+    RT="$(resolve_runtime "${PREFERRED_RT}" "$(pwd)")"
+    python3 "${HERDR_RT}" --runtime "${RT}" kill "${TARGET}"
     ;;
 
   manager)
     REPO_DIR="$(pwd)"
     FORCE_ATTACH=0
     USE_FALLBACK=0
+    PREFERRED_RT="auto"
     while [[ $# -gt 0 ]]; do
       case "$1" in
         --repo)     REPO_DIR="$(cd "$2" && pwd)"; shift 2 ;;
         --attach)   FORCE_ATTACH=1; shift ;;
         --fallback) USE_FALLBACK=1; shift ;;
+        --runtime)  PREFERRED_RT="$2"; shift 2 ;;
         *)          echo "Opção desconhecida: $1" >&2; exit 1 ;;
       esac
     done
 
+    RESOLVED_ROOT="$(read_ctx_key "${REPO_DIR}" "repo_root")"
+    [[ -n "${RESOLVED_ROOT}" ]] && REPO_DIR="${RESOLVED_ROOT}"
+
+    RT="$(resolve_runtime "${PREFERRED_RT}" "${REPO_DIR}")"
     REPO_NAME="$(basename "${REPO_DIR}" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g')"
     TERM_NAME="manager-${REPO_NAME}"
-    PROJECT="$(read_devos_toml "${REPO_DIR}" "plane.project")"
-    TEMPLATE="manager"
+    PROJECT="$(read_ctx_key "${REPO_DIR}" "plane_project")"
 
+    AGENT_JSON="$(resolve_agent_json "${REPO_DIR}" "by-name" "manager" || true)"
+    if [[ -z "${AGENT_JSON}" ]]; then
+      echo "Erro: agente 'manager' não encontrado ou desativado para este projeto." >&2
+      exit 1
+    fi
+
+    IFS=$'\t' read -r HAS_FB TEMPLATE_MAIN TEMPLATE_FB TPL_MAIN_PATH TPL_FB_PATH < <(python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+print("\t".join([
+    "1" if d.get("has_fallback") else "0",
+    d.get("template_name", "manager"),
+    d.get("fallback_template_name", ""),
+    d.get("template_path", ""),
+    d.get("fallback_template_path", ""),
+]))
+' <<< "${AGENT_JSON}")
+
+    TEMPLATE="${TEMPLATE_MAIN}"
+    TEMPLATE_PATH="${TPL_MAIN_PATH}"
     if [[ "${USE_FALLBACK}" -eq 1 ]]; then
-      MATCH="$(resolve_agent_from_yaml "by-name" "manager" || true)"
-      HAS_FB="$(printf '%s' "${MATCH}" | cut -f3)"
       if [[ "${HAS_FB}" != "1" ]]; then
-        echo "Erro: agente 'manager' não possui runner.fallback configurado em agents/manager.yaml." >&2
+        echo "Erro: agente 'manager' não possui runner.fallback configurado." >&2
         exit 1
       fi
-      if [[ ! -f "${DEVOS_HOME}/templates/manager-fallback.md" ]]; then
-        echo "Erro: template 'manager-fallback' não compilado. Rode: devos agents reload" >&2
-        exit 1
+      TEMPLATE="${TEMPLATE_FB}"
+      TEMPLATE_PATH="${TPL_FB_PATH}"
+    fi
+
+    ensure_compiled_template "${REPO_DIR}" "${TEMPLATE_PATH}"
+
+    PROJECT_HINT=""
+    [[ -n "${PROJECT}" ]] && PROJECT_HINT=" Projeto Plane: '${PROJECT}'."
+    FB_HINT=""
+    [[ "${USE_FALLBACK}" -eq 1 ]] && FB_HINT=" Sessão iniciada em modo FALLBACK."
+    START_PROMPT="Sessão de gerenciamento iniciada em ${REPO_DIR}.${PROJECT_HINT}${FB_HINT} Aguarde instruções do Humano."
+
+    if [[ "${RT}" == "herdr" ]]; then
+      if [[ "${USE_FALLBACK}" -eq 1 ]]; then
+        CUR_INFO="$(python3 "${HERDR_RT}" --runtime herdr get-info "${TERM_NAME}" 2>/dev/null || true)"
+        if [[ -n "${CUR_INFO}" ]]; then
+          CUR_FB="$(python3 -c 'import json,sys; print("1" if json.load(sys.stdin).get("is_fallback") else "0")' <<< "${CUR_INFO}")"
+          if [[ "${CUR_FB}" != "1" ]]; then
+            echo "==> Encerrando '${TERM_NAME}' (primário) no Herdr TUI para reativar em fallback..."
+            python3 "${HERDR_RT}" --runtime herdr kill "${TERM_NAME}" >/dev/null 2>&1 || true
+          fi
+        fi
       fi
-      TEMPLATE="manager-fallback"
-      if hc get "${TERM_NAME}" >/dev/null 2>&1; then
+      echo "==> Iniciando/focando gerente '${TERM_NAME}' (${TEMPLATE}) no Herdr TUI em ${REPO_DIR}"
+      START_ARGS=(
+        python3 "${HERDR_RT}" --runtime herdr start
+        --name "${TERM_NAME}"
+        --role "manager"
+        --template-path "${TEMPLATE_PATH}"
+        --template-name "${TEMPLATE}"
+        --cwd "${REPO_DIR}"
+        --repo "${REPO_DIR}"
+        --mode manager
+        --prompt "${START_PROMPT}"
+      )
+      [[ "${USE_FALLBACK}" -eq 1 ]] && START_ARGS+=(--fallback)
+      [[ "${FORCE_ATTACH}" -eq 1 ]] && START_ARGS+=(--attach)
+      RES_JSON="$("${START_ARGS[@]}")"
+      PANE_ID="$(python3 -c 'import json,sys; print(json.load(sys.stdin).get("pane_id",""))' <<< "${RES_JSON}")"
+      echo "==> Gerente pronto no Herdr TUI (nome=${TERM_NAME}, pane=${PANE_ID})."
+    else
+      if [[ "${USE_FALLBACK}" -eq 1 ]] && hc get "${TERM_NAME}" >/dev/null 2>&1; then
         CUR_FB="$(hc get "${TERM_NAME}" --json | python3 -c 'import json,sys; print((json.load(sys.stdin).get("labels") or {}).get("devos_fallback","0"))')"
         if [[ "${CUR_FB}" != "1" ]]; then
           echo "==> Encerrando '${TERM_NAME}' (primário) para reativar em modo fallback..."
@@ -381,59 +384,52 @@ PY
           hc rm "${TERM_NAME}" >/dev/null 2>&1 || true
         fi
       fi
-    fi
-
-    if ! hc get "${TERM_NAME}" >/dev/null 2>&1; then
-      PROJECT_HINT=""
-      [[ -n "${PROJECT}" ]] && PROJECT_HINT=" Projeto Plane: '${PROJECT}'."
-      FB_HINT=""
-      [[ "${USE_FALLBACK}" -eq 1 ]] && FB_HINT=" Sessão iniciada em modo FALLBACK."
-      echo "==> Iniciando gerente '${TERM_NAME}' (${TEMPLATE}) em ${REPO_DIR}"
-      hc run --bg --keep --name "${TERM_NAME}" --cwd "${REPO_DIR}" \
-        --label "devos_role=manager" \
-        --label "devos_fallback=${USE_FALLBACK}" \
-        --label "devos_repo=${REPO_DIR}" \
-        "${TEMPLATE}" "Sessão de gerenciamento iniciada em ${REPO_DIR}.${PROJECT_HINT}${FB_HINT} Aguarde instruções do Humano."
-    else
-      echo "==> Gerente já ativo: ${TERM_NAME}"
-    fi
-
-    if [[ "${FORCE_ATTACH}" -eq 0 ]] && command -v herdr-app >/dev/null 2>&1 && herdr-app status >/dev/null 2>&1; then
-      herdr_attach_pane "${TERM_NAME}" tab
-      echo "==> Gerente aberto e focado no Herdr (aba '${TERM_NAME}'). Novos agentes dividirão a tela ao lado automaticamente."
-    else
-      exec hc attach "${TERM_NAME}"
+      if ! hc get "${TERM_NAME}" >/dev/null 2>&1; then
+        echo "==> Iniciando gerente '${TERM_NAME}' (${TEMPLATE}) em ${REPO_DIR}"
+        hc run --bg --keep --name "${TERM_NAME}" --cwd "${REPO_DIR}" \
+          --label "devos_role=manager" \
+          --label "devos_fallback=${USE_FALLBACK}" \
+          --label "devos_repo=${REPO_DIR}" \
+          "${TEMPLATE}" "${START_PROMPT}"
+      else
+        echo "==> Gerente já ativo: ${TERM_NAME}"
+      fi
+      if [[ "${FORCE_ATTACH}" -eq 0 ]] && command -v herdr-app >/dev/null 2>&1 && herdr-app status >/dev/null 2>&1; then
+        python3 "${HERDR_RT}" --runtime hc hc-attach-pane "${TERM_NAME}" --mode tab
+        echo "==> Gerente aberto e focado no Herdr GUI (aba '${TERM_NAME}')."
+      else
+        exec hc attach "${TERM_NAME}"
+      fi
     fi
     ;;
 
   watch)
-    if ! command -v herdr-app >/dev/null 2>&1 || ! herdr-app status >/dev/null 2>&1; then
-      echo "Herdr GUI (herdr-app) não está aberto nesta sessão." >&2
-      exit 1
-    fi
-    # Primeiro garante que qualquer manager ativo tenha sua aba própria
-    for t in $(hc ls --json | python3 -c 'import json,sys; [print(x["address"]) for x in json.load(sys.stdin).get("terminals",[]) if x.get("state")=="live" and (x.get("name") or "").startswith("manager-")]'); do
-      herdr_attach_pane "$t" tab
+    PREFERRED_RT="auto"
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --runtime) PREFERRED_RT="$2"; shift 2 ;;
+        *)         echo "Opção desconhecida: $1" >&2; exit 1 ;;
+      esac
     done
-    # Depois abre em panes divididos todos os agentes especialistas ativos
-    for t in $(hc ls --json | python3 -c 'import json,sys; prefixes=("po-","architect-","sm-","dev-","qa-","security-","devops-"); [print(x["address"]) for x in json.load(sys.stdin).get("terminals",[]) if x.get("state")=="live" and (x.get("name") or "").startswith(prefixes)]'); do
-      herdr_attach_pane "$t" auto
-    done
-    echo "==> Panes sincronizados no Herdr."
+    RT="$(resolve_runtime "${PREFERRED_RT}" "$(pwd)")"
+    python3 "${HERDR_RT}" --runtime "${RT}" watch
     ;;
 
   check-credits)
     [[ $# -lt 1 ]] && { echo "Uso: devos check-credits <terminal> [--json]" >&2; exit 1; }
     TERM_TARGET="$1"
     shift
-    OUT_JSON=0
+    OUT_JSON=()
+    PREFERRED_RT="auto"
     while [[ $# -gt 0 ]]; do
       case "$1" in
-        --json) OUT_JSON=1; shift ;;
-        *) echo "Opção desconhecida: $1" >&2; exit 1 ;;
+        --json)    OUT_JSON=(--json); shift ;;
+        --runtime) PREFERRED_RT="$2"; shift 2 ;;
+        *)         echo "Opção desconhecida: $1" >&2; exit 1 ;;
       esac
     done
-    detect_credit_exhaustion "${TERM_TARGET}" "${OUT_JSON}"
+    RT="$(resolve_runtime "${PREFERRED_RT}" "$(pwd)")"
+    python3 "${HERDR_RT}" --runtime "${RT}" check-credits "${TERM_TARGET}" "${OUT_JSON[@]}"
     ;;
 
   fallback)
@@ -447,6 +443,7 @@ PY
     ATTACH=0
     OPEN_PANE=1
     FORCE=0
+    PREFERRED_RT="auto"
 
     while [[ $# -gt 0 ]]; do
       case "$1" in
@@ -456,56 +453,35 @@ PY
         --attach)  ATTACH=1; shift ;;
         --no-pane) OPEN_PANE=0; shift ;;
         --force)   FORCE=1; shift ;;
+        --runtime) PREFERRED_RT="$2"; shift 2 ;;
         *)         echo "Opção desconhecida: $1" >&2; exit 1 ;;
       esac
     done
 
-    TERM_INFO="$(hc get "${TERM_TARGET}" --json 2>/dev/null || true)"
+    RT="$(resolve_runtime "${PREFERRED_RT}" "$(pwd)")"
+    TERM_INFO="$(python3 "${HERDR_RT}" --runtime "${RT}" get-info "${TERM_TARGET}" 2>/dev/null || true)"
     if [[ -z "${TERM_INFO}" ]]; then
-      echo "Erro: terminal '${TERM_TARGET}' não encontrado no Herdr." >&2
-      echo "Se o terminal já foi removido, use: devos run <ISSUE-ID> --role <agente> --fallback" >&2
+      echo "Erro: terminal '${TERM_TARGET}' não encontrado no runtime '${RT}'." >&2
+      echo "Se já foi encerrado, use: devos run <ISSUE-ID> --role <agente> --fallback" >&2
       exit 1
     fi
 
-    IFS=$'\t' read -r TERM_NAME TARGET_CWD PREV_ROLE PREV_ISSUE PREV_FB PREV_REPO PREV_PARENT < <(TERM_INFO="${TERM_INFO}" python3 - "${AGENTS_DIR}" <<'PY'
-import glob, json, os, sys, yaml
-
-agents_dir = sys.argv[1]
-info = json.loads(os.environ["TERM_INFO"])
-labels = info.get("labels") or {}
-name = str(info.get("name") or info.get("address") or "").strip()
-cwd = str((info.get("foreground") or {}).get("cwd") or info.get("cwd") or "").strip()
-role = str(labels.get("devos_role") or "").strip()
-issue = str(labels.get("devos_issue") or "").strip()
-is_fb = str(labels.get("devos_fallback") or "0").strip()
-repo = str(labels.get("devos_repo") or "").strip()
-parent = str(info.get("parent") or "").strip()
-
-if not role and name:
-    # Infere o papel pelo prefixo mais longo entre os agents/*.yaml
-    candidates = []
-    for path in glob.glob(os.path.join(agents_dir, "*.yaml")) + glob.glob(os.path.join(agents_dir, "*.yml")):
-        with open(path, "r", encoding="utf-8") as f:
-            cfg = yaml.safe_load(f)
-        if isinstance(cfg, dict) and cfg.get("enabled", True):
-            aname = str(cfg.get("name") or os.path.splitext(os.path.basename(path))[0]).strip()
-            candidates.append(aname)
-    for cand in sorted(candidates, key=len, reverse=True):
-        if name == cand or name.startswith(cand + "-"):
-            role = cand
-            break
-
-if not issue and role and role != "manager" and name.startswith(role + "-"):
-    suffix = name[len(role) + 1:]
-    if suffix:
-        issue = suffix.upper()
-
+    IFS=$'\t' read -r TERM_NAME TARGET_CWD PREV_ROLE PREV_ISSUE PREV_FB PREV_REPO PREV_PARENT < <(python3 -c '
+import json, sys
+info = json.load(sys.stdin)
 def safe(v):
-    return v if v else "-"
-
-print("\t".join([safe(name), safe(cwd), safe(role), safe(issue), safe(is_fb), safe(repo), safe(parent)]))
-PY
-)
+    s = str(v or "").strip()
+    return s if s else "-"
+print("\t".join([
+    safe(info.get("name")),
+    safe(info.get("cwd")),
+    safe(info.get("role")),
+    safe(info.get("issue")),
+    "1" if info.get("is_fallback") else "0",
+    safe(info.get("repo")),
+    safe(info.get("parent")),
+]))
+' <<< "${TERM_INFO}")
 
     [[ "${PREV_ROLE}" == "-" ]] && PREV_ROLE=""
     [[ "${PREV_ISSUE}" == "-" ]] && PREV_ISSUE=""
@@ -518,50 +494,79 @@ PY
       exit 2
     fi
 
+    REPO_DIR="${PREV_REPO:-${TARGET_CWD}}"
+    RESOLVED_ROOT="$(read_ctx_key "${REPO_DIR}" "repo_root")"
+    [[ -n "${RESOLVED_ROOT}" ]] && REPO_DIR="${RESOLVED_ROOT}"
+
+    # Se PREV_ROLE vazio, tenta inferir pelos agentes configurados no projeto
+    if [[ -z "${OVERRIDE_ROLE}" && -z "${PREV_ROLE}" ]]; then
+      PREV_ROLE="$(python3 - "${DEVOS_HOME}" "${REPO_DIR}" "${TERM_NAME}" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1] + "/scripts")
+import devos_lib
+ctx = devos_lib.resolve_project_context(sys.argv[1], sys.argv[2])
+tname = sys.argv[3]
+cands = sorted([a["name"] for a in devos_lib.load_agents(ctx)], key=len, reverse=True)
+for c in cands:
+    if tname == c or tname.startswith(c + "-"):
+        print(c)
+        break
+PY
+)"
+    fi
+
     ROLE="${OVERRIDE_ROLE:-${PREV_ROLE}}"
     ISSUE_ID="${OVERRIDE_ISSUE:-${PREV_ISSUE}}"
-    REPO_DIR="${PREV_REPO:-${TARGET_CWD}}"
+    if [[ -z "${ISSUE_ID}" && -n "${ROLE}" && "${ROLE}" != "manager" && "${TERM_NAME}" == "${ROLE}-"* ]]; then
+      ISSUE_ID="$(echo "${TERM_NAME#${ROLE}-}" | tr '[:lower:]' '[:upper:]')"
+    fi
 
     if [[ -z "${ROLE}" ]]; then
       echo "Erro: não foi possível inferir o papel do terminal '${TERM_NAME}'. Informe com --role <agente>." >&2
       exit 1
     fi
 
-    MATCH="$(resolve_agent_from_yaml "by-name" "${ROLE}" || true)"
-    if [[ -z "${MATCH}" ]]; then
-      echo "Erro: agente '${ROLE}' não encontrado ou desativado em ${AGENTS_DIR}." >&2
+    AGENT_JSON="$(resolve_agent_json "${REPO_DIR}" "by-name" "${ROLE}" || true)"
+    if [[ -z "${AGENT_JSON}" ]]; then
+      echo "Erro: agente '${ROLE}' não encontrado ou desativado para o projeto em ${REPO_DIR}." >&2
       exit 1
     fi
 
-    ROLE="$(printf '%s' "${MATCH}" | cut -f1)"
-    WS_MODE="$(printf '%s' "${MATCH}" | cut -f2)"
-    HAS_FB="$(printf '%s' "${MATCH}" | cut -f3)"
-    FB_CMD="$(printf '%s' "${MATCH}" | cut -f4)"
-    FB_MODEL="$(printf '%s' "${MATCH}" | cut -f5)"
+    IFS=$'\t' read -r ROLE HAS_FB FB_CMD FB_MODEL FB_TEMPLATE FB_TPL_PATH < <(python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+print("\t".join([
+    d.get("name", ""),
+    "1" if d.get("has_fallback") else "0",
+    d.get("fallback_command", ""),
+    d.get("fallback_model") or "(default)",
+    d.get("fallback_template_name", ""),
+    d.get("fallback_template_path", ""),
+]))
+' <<< "${AGENT_JSON}")
 
     if [[ "${HAS_FB}" != "1" ]]; then
-      echo "Erro: agente '${ROLE}' não possui runner.fallback configurado em agents/${ROLE}.yaml." >&2
+      echo "Erro: agente '${ROLE}' não possui runner.fallback configurado." >&2
       exit 1
     fi
 
-    FB_TEMPLATE="${ROLE}-fallback"
-    if [[ ! -f "${DEVOS_HOME}/templates/${FB_TEMPLATE}.md" ]]; then
-      echo "Erro: template '${FB_TEMPLATE}' não encontrado. Rode: devos agents reload" >&2
-      exit 1
-    fi
+    ensure_compiled_template "${REPO_DIR}" "${FB_TPL_PATH}"
 
-    PROJECT="$(read_devos_toml "${REPO_DIR}" "plane.project")"
-    [[ -z "${PROJECT}" ]] && PROJECT="$(read_devos_toml "${TARGET_CWD}" "plane.project")"
+    PROJECT="$(read_ctx_key "${REPO_DIR}" "plane_project")"
     PROJECT_HINT=""
     [[ -n "${PROJECT}" ]] && PROJECT_HINT=" do projeto '${PROJECT}'"
 
-    REPORT_TARGET="${HC_TERMINAL_ID:-${PREV_PARENT}}"
+    if [[ "${RT}" == "herdr" ]]; then
+      REPORT_TARGET="${HERDR_PANE_ID:-${PREV_PARENT}}"
+    else
+      REPORT_TARGET="${HC_TERMINAL_ID:-${PREV_PARENT}}"
+    fi
     REPORT_HINT=""
     if [[ -n "${REPORT_TARGET}" ]]; then
       if [[ -n "${ISSUE_ID}" ]]; then
-        REPORT_HINT=" Ao concluir ou travar, reporte com: hc send ${REPORT_TARGET} \"[${ROLE^^}] ${ISSUE_ID} -> <ESTADO>: <resumo>\"."
+        REPORT_HINT=" Ao concluir ou travar, reporte com: devos send ${REPORT_TARGET} \"[${ROLE^^}] ${ISSUE_ID} -> <ESTADO>: <resumo>\"."
       else
-        REPORT_HINT=" Ao concluir ou travar, reporte com: hc send ${REPORT_TARGET} \"[${ROLE^^}] <resumo>\"."
+        REPORT_HINT=" Ao concluir ou travar, reporte com: devos send ${REPORT_TARGET} \"[${ROLE^^}] <resumo>\"."
       fi
     fi
 
@@ -569,44 +574,64 @@ PY
     [[ -n "${EXTRA_PROMPT}" ]] && EXTRA_HINT=" Instrução adicional: ${EXTRA_PROMPT}"
 
     if [[ "${ROLE}" == "manager" ]]; then
-      TASK_PROMPT="Sessão de gerenciamento reativada em modo FALLBACK em ${TARGET_CWD}.${PROJECT_HINT} O modelo principal ficou sem créditos. Verifique 'hc ls --table' e 'devos board' para retomar o contexto e aguarde instruções do Humano.${EXTRA_HINT}"
+      TASK_PROMPT="Sessão de gerenciamento reativada em modo FALLBACK em ${TARGET_CWD}.${PROJECT_HINT} O modelo principal ficou sem créditos. Verifique 'devos ps' e 'devos board' para retomar o contexto e aguarde instruções do Humano.${EXTRA_HINT}"
     elif [[ -n "${ISSUE_ID}" ]]; then
       TASK_PROMPT="Você foi reativado em modo FALLBACK como ${ROLE} no card ${ISSUE_ID}${PROJECT_HINT} porque o modelo principal ficou sem créditos. Diretório de trabalho preservado: ${TARGET_CWD}. Leia o card com 'planecli --no-cache wi show ${ISSUE_ID}' e inspecione 'git status', 'git diff' e 'git log -3' para continuar exatamente de onde o agente anterior parou sem refazer trabalho já concluído. Siga seu protocolo.${REPORT_HINT}${EXTRA_HINT}"
     else
       TASK_PROMPT="Você foi reativado em modo FALLBACK como ${ROLE}${PROJECT_HINT} porque o modelo principal ficou sem créditos. Diretório de trabalho preservado: ${TARGET_CWD}. Inspecione o estado atual do diretório ('git status', 'git diff', comentários recentes no Plane) para continuar de onde o agente anterior parou. Siga seu protocolo.${REPORT_HINT}${EXTRA_HINT}"
     fi
 
-    echo "==> Reativando '${TERM_NAME}' em modo FALLBACK (agente=${ROLE}, template=${FB_TEMPLATE})"
+    echo "==> Reativando '${TERM_NAME}' em modo FALLBACK (runtime=${RT}, agente=${ROLE}, template=${FB_TEMPLATE})"
     echo "==> Fallback: ${FB_CMD} | modelo=${FB_MODEL}"
     echo "==> CWD preservado: ${TARGET_CWD}"
 
-    hc kill "${TERM_TARGET}" >/dev/null 2>&1 || true
-    hc rm "${TERM_TARGET}" >/dev/null 2>&1 || true
+    python3 "${HERDR_RT}" --runtime "${RT}" kill "${TERM_TARGET}" >/dev/null 2>&1 || true
 
-    RUN_ARGS=(run --bg --name "${TERM_NAME}" --cwd "${TARGET_CWD}")
-    [[ "${ROLE}" == "manager" ]] && RUN_ARGS+=(--keep)
-    RUN_ARGS+=(
-      --label "devos_role=${ROLE}"
-      --label "devos_fallback=1"
-      --label "devos_repo=${REPO_DIR}"
-    )
-    [[ -n "${ISSUE_ID}" ]] && RUN_ARGS+=(--label "devos_issue=${ISSUE_ID}")
-    RUN_ARGS+=("${FB_TEMPLATE}" "${TASK_PROMPT}")
-
-    hc "${RUN_ARGS[@]}"
-
-    if [[ "${OPEN_PANE}" -eq 1 ]]; then
-      if [[ "${ROLE}" == "manager" ]]; then
-        herdr_attach_pane "${TERM_NAME}" tab || true
-      else
-        herdr_attach_pane "${TERM_NAME}" auto || true
-      fi
-    fi
-
-    if [[ "${ATTACH}" -eq 1 ]]; then
-      exec hc attach "${TERM_NAME}"
+    if [[ "${RT}" == "herdr" ]]; then
+      MODE_ARG="worker"
+      [[ "${ROLE}" == "manager" ]] && MODE_ARG="manager"
+      START_ARGS=(
+        python3 "${HERDR_RT}" --runtime herdr start
+        --name "${TERM_NAME}"
+        --role "${ROLE}"
+        --template-path "${FB_TPL_PATH}"
+        --template-name "${FB_TEMPLATE}"
+        --cwd "${TARGET_CWD}"
+        --repo "${REPO_DIR}"
+        --issue "${ISSUE_ID}"
+        --mode "${MODE_ARG}"
+        --fallback
+        --prompt "${TASK_PROMPT}"
+      )
+      [[ "${OPEN_PANE}" -eq 0 ]] && START_ARGS+=(--no-pane)
+      [[ "${ATTACH}" -eq 1 ]] && START_ARGS+=(--attach)
+      RES_JSON="$("${START_ARGS[@]}")"
+      PANE_ID="$(python3 -c 'import json,sys; print(json.load(sys.stdin).get("pane_id",""))' <<< "${RES_JSON}")"
+      echo "Agente reativado em fallback no Herdr TUI (nome=${TERM_NAME}, pane=${PANE_ID})."
     else
-      echo "Agente reativado em fallback. Acompanhe no pane do Herdr ou via: hc attach ${TERM_NAME}"
+      RUN_ARGS=(run --bg --name "${TERM_NAME}" --cwd "${TARGET_CWD}")
+      [[ "${ROLE}" == "manager" ]] && RUN_ARGS+=(--keep)
+      RUN_ARGS+=(
+        --label "devos_role=${ROLE}"
+        --label "devos_fallback=1"
+        --label "devos_repo=${REPO_DIR}"
+      )
+      [[ -n "${ISSUE_ID}" ]] && RUN_ARGS+=(--label "devos_issue=${ISSUE_ID}")
+      RUN_ARGS+=("${FB_TEMPLATE}" "${TASK_PROMPT}")
+      hc "${RUN_ARGS[@]}"
+
+      if [[ "${OPEN_PANE}" -eq 1 ]]; then
+        if [[ "${ROLE}" == "manager" ]]; then
+          python3 "${HERDR_RT}" --runtime hc hc-attach-pane "${TERM_NAME}" --mode tab || true
+        else
+          python3 "${HERDR_RT}" --runtime hc hc-attach-pane "${TERM_NAME}" --mode auto || true
+        fi
+      fi
+      if [[ "${ATTACH}" -eq 1 ]]; then
+        exec hc attach "${TERM_NAME}"
+      else
+        echo "Agente reativado em fallback. Acompanhe no pane do Herdr ou via: hc attach ${TERM_NAME}"
+      fi
     fi
     ;;
 
@@ -616,155 +641,23 @@ PY
     shift
     TIMEOUT=300
     WATCH_ISSUE=""
-    AUTO_FALLBACK=0
+    AUTO_FALLBACK=()
+    PREFERRED_RT="auto"
     while [[ $# -gt 0 ]]; do
       case "$1" in
         --timeout)       TIMEOUT="$2"; shift 2 ;;
         --issue)         WATCH_ISSUE="$2"; shift 2 ;;
-        --auto-fallback) AUTO_FALLBACK=1; shift ;;
-        *) echo "Opção desconhecida: $1" >&2; exit 1 ;;
+        --auto-fallback) AUTO_FALLBACK=(--auto-fallback); shift ;;
+        --runtime)       PREFERRED_RT="$2"; shift 2 ;;
+        *)               echo "Opção desconhecida: $1" >&2; exit 1 ;;
       esac
     done
-    python3 - "${TERM_TARGET}" "${TIMEOUT}" "${WATCH_ISSUE}" "${AUTO_FALLBACK}" "${DEVOS_HOME}/scripts/devos" <<'PY'
-import json, re, subprocess, sys, time
-
-target = sys.argv[1]
-timeout = int(sys.argv[2])
-watch_issue = sys.argv[3].strip()
-auto_fallback = sys.argv[4] == "1"
-devos_bin = sys.argv[5]
-deadline = time.time() + timeout
-idle_hits = 0
-credit_hits = 0
-
-ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]|\x1b\][^\x07]*\x07")
-BUSY_TOKENS = ("ctrl+c to stop", "Thinking", "Running", "Generating", "Waiting", "Retrying in")
-READY_PROMPTS = ("Add a follow-up", "Plan, search, build anything", "Type a message", "Type your message", "Ask anything", "Send a message")
-CODE_LINE_RE = re.compile(r"^\s*([+\-]{1,3}\s|//|/\*|\*|#\s|def\s+test_|it\(|test\(|assert\b|expect\(|@Test\b)")
-CREDIT_PATTERNS = [
-    (re.compile(r"\b(out of credits|no credits( left| remaining)?|insufficient[_\s-]credits?|credit balance (is )?(too low|exhausted|empty|zero)|credits? exhausted|ran out of credits|sem cr[eé]ditos|cr[eé]ditos esgotados)\b", re.I), "out_of_credits"),
-    (re.compile(r"\b(usage limit( reached| exceeded)?|hit (your |the )?(usage |plan |monthly |spending |credit )?limit|reached (your |the )?(usage |plan |monthly |spending |credit )?limit|monthly (usage |spend )?limit|spend(ing)? limit( reached| exceeded)?|plan limit( reached| exceeded)?|free tier limit|fast requests? limit|limite de uso)\b", re.I), "usage_limit"),
-    (re.compile(r"\b(insufficient_quota|quota[_\s-]exceeded|exceeded (your )?(current )?quota|resource_exhausted|out of quota|cota excedida)\b", re.I), "quota_exceeded"),
-    (re.compile(r"\b(payment required|billing (hard )?limit|402 payment required|http\s*402|status[:\s]+402|upgrade your plan|enable usage[- ]based pricing|switch to usage[- ]based)\b", re.I), "billing_limit"),
-    (re.compile(r"\b(rate[_\s-]limit[_\s-](exceeded|reached|error)|too many requests|http\s*429|status[:\s]+429|error[:\s]+429)\b", re.I), "rate_limit"),
-]
-
-def get_issue_state(issue_id):
-    if not issue_id:
-        return ""
-    r = subprocess.run(["planecli", "--no-cache", "wi", "show", issue_id, "--no-comments", "--json"], capture_output=True, text=True)
-    if r.returncode != 0:
-        return ""
-    try:
-        return str(json.loads(r.stdout).get("state") or "")
-    except Exception:
-        return ""
-
-def find_credit_error(raw_screen):
-    clean = ANSI_RE.sub("", raw_screen or "")
-    lines = [ln for ln in clean.splitlines() if ln.strip()]
-    for ln in reversed(lines[-35:]):
-        if CODE_LINE_RE.match(ln):
-            continue
-        for pat, reason in CREDIT_PATTERNS:
-            if pat.search(ln):
-                return reason, ln.strip()[:200]
-    return "", ""
-
-def try_auto_fallback(info, reason):
-    labels = info.get("labels") or {}
-    if not auto_fallback or str(labels.get("devos_fallback") or "0") == "1":
-        return False
-    cmd = [devos_bin, "fallback", target]
-    if watch_issue:
-        cmd += ["--issue", watch_issue]
-    print(f"{target}: créditos esgotados ({reason}) — reativando automaticamente em fallback...", flush=True)
-    fb_res = subprocess.run(cmd, text=True)
-    return fb_res.returncode == 0
-
-initial_state = get_issue_state(watch_issue) if watch_issue else ""
-last_plane_check = time.time()
-
-while time.time() < deadline:
-    res = subprocess.run(["hc", "get", target, "--json"], capture_output=True, text=True)
-    if res.returncode != 0:
-        print(f"Terminal '{target}' não encontrado.", file=sys.stderr)
-        sys.exit(1)
-    info = json.loads(res.stdout)
-    state = info.get("state", "")
-    status = info.get("status")
-
-    scr = subprocess.run(["hc", "read", target, "--lines", "40"], capture_output=True, text=True).stdout
-    clean_scr = ANSI_RE.sub("", scr or "")
-    tail = "\n".join(clean_scr.splitlines()[-12:])
-
-    if watch_issue and initial_state and (time.time() - last_plane_check) >= 15:
-        last_plane_check = time.time()
-        cur_state = get_issue_state(watch_issue)
-        if cur_state and cur_state != initial_state:
-            print(f"{target}: card {watch_issue} mudou de estado no Plane")
-            sys.exit(0)
-
-    if state == "finished" or status in ("done", "blocked", "error"):
-        reason, matched = find_credit_error(scr)
-        if reason:
-            if try_auto_fallback(info, reason):
-                idle_hits = 0
-                credit_hits = 0
-                time.sleep(3)
-                continue
-            print(f"{target}: credit_exhausted ({reason}): {matched}")
-            sys.exit(42)
-        print(f"{target}: state={state} status={status}")
-        sys.exit(0)
-
-    busy = any(tok in tail for tok in BUSY_TOKENS)
-    ready_prompt = any(tok in tail for tok in READY_PROMPTS)
-
-    if not busy:
-        reason, matched = find_credit_error(scr)
-        if reason:
-            credit_hits += 1
-            if credit_hits >= 2:
-                if try_auto_fallback(info, reason):
-                    idle_hits = 0
-                    credit_hits = 0
-                    time.sleep(3)
-                    continue
-                print(f"{target}: credit_exhausted ({reason}): {matched}")
-                sys.exit(42)
-        else:
-            credit_hits = 0
-    else:
-        credit_hits = 0
-
-    if ready_prompt and not busy:
-        idle_hits += 1
-        if idle_hits >= 2:
-            if watch_issue and initial_state:
-                cur_state = get_issue_state(watch_issue)
-                if cur_state and cur_state != initial_state:
-                    print(f"{target}: card {watch_issue} mudou de estado no Plane")
-                    sys.exit(0)
-            reason, matched = find_credit_error(scr)
-            if reason:
-                if try_auto_fallback(info, reason):
-                    idle_hits = 0
-                    credit_hits = 0
-                    time.sleep(3)
-                    continue
-                print(f"{target}: credit_exhausted ({reason}): {matched}")
-                sys.exit(42)
-            print(f"{target}: idle (turno concluído)")
-            sys.exit(0)
-    else:
-        idle_hits = 0
-
-    time.sleep(3)
-
-print(f"{target}: timeout após {timeout}s", file=sys.stderr)
-sys.exit(124)
-PY
+    RT="$(resolve_runtime "${PREFERRED_RT}" "$(pwd)")"
+    python3 "${HERDR_RT}" --runtime "${RT}" wait "${TERM_TARGET}" \
+      --issue "${WATCH_ISSUE}" \
+      --timeout "${TIMEOUT}" \
+      --devos-bin "${DEVOS_HOME}/scripts/devos" \
+      "${AUTO_FALLBACK[@]}"
     ;;
 
   memory)
@@ -784,7 +677,7 @@ PY
     ;;
 
   board)
-    PROJECT="${1:-$(read_devos_toml "$(pwd)" "plane.project")}"
+    PROJECT="${1:-$(read_ctx_key "$(pwd)" "plane_project")}"
     if [[ -n "${PROJECT}" ]]; then
       planecli --no-cache wi ls -p "${PROJECT}"
     else
@@ -802,6 +695,7 @@ PY
     ATTACH=0
     OPEN_PANE=1
     USE_FALLBACK=0
+    PREFERRED_RT="auto"
 
     while [[ $# -gt 0 ]]; do
       case "$1" in
@@ -810,12 +704,18 @@ PY
         --fallback) USE_FALLBACK=1; shift ;;
         --attach)   ATTACH=1; shift ;;
         --no-pane)  OPEN_PANE=0; shift ;;
+        --runtime)  PREFERRED_RT="$2"; shift 2 ;;
         *)          echo "Opção desconhecida: $1" >&2; exit 1 ;;
       esac
     done
 
-    PROJECT="$(read_devos_toml "${REPO_DIR}" "plane.project")"
-    BASE_BRANCH="$(read_devos_toml "${REPO_DIR}" "git.base_branch")"
+    RESOLVED_ROOT="$(read_ctx_key "${REPO_DIR}" "repo_root")"
+    [[ -n "${RESOLVED_ROOT}" ]] && REPO_DIR="${RESOLVED_ROOT}"
+
+    RT="$(resolve_runtime "${PREFERRED_RT}" "${REPO_DIR}")"
+    PROJECT="$(read_ctx_key "${REPO_DIR}" "plane_project")"
+    BASE_BRANCH="$(read_ctx_key "${REPO_DIR}" "base_branch")"
+    AGENTS_DIR_RESOLVED="$(read_ctx_key "${REPO_DIR}" "agents_dir")"
 
     STATE=""
     TITLE="task"
@@ -834,7 +734,6 @@ if isinstance(s, dict):
 proj = str(data.get("project") or "").strip()
 print(f"{str(s).strip()}\t{proj}")
 ' <<< "${JSON_OUT}")
-      # Se o planecli devolveu UUID de estado, resolve o nome real via state ls
       if [[ "${STATE}" =~ ^[0-9a-fA-F-]{36}$ ]]; then
         STATE_PROJECT="${PROJECT:-${PROJECT_UUID}}"
         STATES_JSON="$(planecli --no-cache state ls -p "${STATE_PROJECT}" --json 2>/dev/null || echo '[]')"
@@ -855,57 +754,57 @@ data = json.load(sys.stdin)
 print((data.get("name") or data.get("title") or "task").replace("\n", " ").strip())
 ' <<< "${JSON_OUT}")"
 
-      # Gates humanos explícitos
-      case "${STATE,,}" in
-        "ready to merge")
-          echo "Card ${ISSUE_ID} está em '${STATE}' (Gate Humano #3: revisão e merge)."
-          echo "Se quiser acionar um agente manualmente, use: devos run ${ISSUE_ID} --role <agente>"
-          exit 0
-          ;;
-        "blocked")
-          echo "Card ${ISSUE_ID} está em 'Blocked'. Leia os comentários no Plane (planecli wi show ${ISSUE_ID}) antes de retomar."
-          exit 0
-          ;;
-        "done")
-          echo "Card ${ISSUE_ID} já está em 'Done'."
-          exit 0
-          ;;
-      esac
+      # Gates humanos dinâmicos lidos de .devos/plane.yaml do projeto
+      if GATE_MSG="$(python3 "${DEVOS_LIB}" --devos-home "${DEVOS_HOME}" --repo "${REPO_DIR}" check-gate "${STATE}")"; then
+        echo "${ISSUE_ID}: ${GATE_MSG}"
+        echo "Se quiser acionar um agente manualmente, use: devos run ${ISSUE_ID} --role <agente>"
+        exit 0
+      fi
 
-      MATCH="$(resolve_agent_from_yaml "by-state" "${STATE}" || true)"
-      if [[ -z "${MATCH}" ]]; then
-        echo "Nenhum agente ativo em ${AGENTS_DIR} tem trigger para o estado '${STATE}'." >&2
+      AGENT_JSON="$(resolve_agent_json "${REPO_DIR}" "by-state" "${STATE}" || true)"
+      if [[ -z "${AGENT_JSON}" ]]; then
+        echo "Nenhum agente ativo em ${AGENTS_DIR_RESOLVED} tem trigger para o estado '${STATE}'." >&2
         echo "Veja os gatilhos configurados com: devos agents ls" >&2
         echo "Ou force um agente com: devos run ${ISSUE_ID} --role <agente>" >&2
         exit 1
       fi
     else
-      MATCH="$(resolve_agent_from_yaml "by-name" "${FORCED_ROLE}" || true)"
-      if [[ -z "${MATCH}" ]]; then
-        echo "Agente '${FORCED_ROLE}' não encontrado ou desativado em ${AGENTS_DIR}." >&2
+      AGENT_JSON="$(resolve_agent_json "${REPO_DIR}" "by-name" "${FORCED_ROLE}" || true)"
+      if [[ -z "${AGENT_JSON}" ]]; then
+        echo "Agente '${FORCED_ROLE}' não encontrado ou desativado em ${AGENTS_DIR_RESOLVED}." >&2
         echo "Veja os agentes disponíveis com: devos agents ls" >&2
         exit 1
       fi
     fi
 
-    ROLE="$(printf '%s' "${MATCH}" | cut -f1)"
-    WS_MODE="$(printf '%s' "${MATCH}" | cut -f2)"
-    HAS_FB="$(printf '%s' "${MATCH}" | cut -f3)"
-    FB_CMD="$(printf '%s' "${MATCH}" | cut -f4)"
-    FB_MODEL="$(printf '%s' "${MATCH}" | cut -f5)"
+    IFS=$'\t' read -r ROLE WS_MODE HAS_FB FB_CMD FB_MODEL TPL_MAIN TPL_FB TPL_MAIN_PATH TPL_FB_PATH < <(python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+print("\t".join([
+    d.get("name", ""),
+    d.get("ws_mode", "repo"),
+    "1" if d.get("has_fallback") else "0",
+    d.get("fallback_command", ""),
+    d.get("fallback_model") or "(default)",
+    d.get("template_name", ""),
+    d.get("fallback_template_name", ""),
+    d.get("template_path", ""),
+    d.get("fallback_template_path", ""),
+]))
+' <<< "${AGENT_JSON}")
 
-    TEMPLATE="${ROLE}"
+    TEMPLATE="${TPL_MAIN}"
+    TEMPLATE_PATH="${TPL_MAIN_PATH}"
     if [[ "${USE_FALLBACK}" -eq 1 ]]; then
       if [[ "${HAS_FB}" != "1" ]]; then
-        echo "Erro: agente '${ROLE}' não possui runner.fallback configurado em agents/${ROLE}.yaml." >&2
+        echo "Erro: agente '${ROLE}' não possui runner.fallback configurado." >&2
         exit 1
       fi
-      TEMPLATE="${ROLE}-fallback"
-      if [[ ! -f "${DEVOS_HOME}/templates/${TEMPLATE}.md" ]]; then
-        echo "Erro: template '${TEMPLATE}' não compilado. Rode: devos agents reload" >&2
-        exit 1
-      fi
+      TEMPLATE="${TPL_FB}"
+      TEMPLATE_PATH="${TPL_FB_PATH}"
     fi
+
+    ensure_compiled_template "${REPO_DIR}" "${TEMPLATE_PATH}"
 
     TARGET_CWD="${REPO_DIR}"
     if [[ "${WS_MODE}" == "worktree" ]]; then
@@ -913,18 +812,16 @@ print((data.get("name") or data.get("title") or "task").replace("\n", " ").strip
     fi
 
     TERM_NAME="${ROLE}-$(echo "${ISSUE_ID}" | tr '[:upper:]' '[:lower:]')"
-    # Se já existir um terminal finalizado com o mesmo nome, remove antes de relançar
-    if hc get "${TERM_NAME}" >/dev/null 2>&1; then
-      OLD_STATE="$(hc get "${TERM_NAME}" --json | python3 -c 'import json,sys; print(json.load(sys.stdin).get("state",""))')"
-      if [[ "${OLD_STATE}" == "finished" ]]; then
-        hc rm "${TERM_NAME}" >/dev/null 2>&1 || true
-      fi
-    fi
-
     PROJECT_HINT=""
     [[ -n "${PROJECT}" ]] && PROJECT_HINT=" do projeto '${PROJECT}'"
+
+    if [[ "${RT}" == "herdr" ]]; then
+      REPORT_TARGET="${HERDR_PANE_ID:-}"
+    else
+      REPORT_TARGET="${HC_TERMINAL_ID:-}"
+    fi
     REPORT_HINT=""
-    [[ -n "${HC_TERMINAL_ID:-}" ]] && REPORT_HINT=" Ao concluir ou travar, reporte com: hc send ${HC_TERMINAL_ID} \"[${ROLE^^}] ${ISSUE_ID} -> <ESTADO>: <resumo>\"."
+    [[ -n "${REPORT_TARGET}" ]] && REPORT_HINT=" Ao concluir ou travar, reporte com: devos send ${REPORT_TARGET} \"[${ROLE^^}] ${ISSUE_ID} -> <ESTADO>: <resumo>\"."
 
     if [[ "${USE_FALLBACK}" -eq 1 ]]; then
       TASK_PROMPT="Atue em modo FALLBACK como ${ROLE} no card ${ISSUE_ID}${PROJECT_HINT} no Plane (o modelo principal ficou sem créditos ou foi solicitado fallback). Diretório de trabalho: ${TARGET_CWD}. Leia o card com 'planecli --no-cache wi show ${ISSUE_ID}' e verifique 'git status'/'git diff' para continuar de onde parou sem refazer trabalho já concluído. Siga seu protocolo.${REPORT_HINT}"
@@ -932,26 +829,52 @@ print((data.get("name") or data.get("title") or "task").replace("\n", " ").strip
       TASK_PROMPT="Atue como ${ROLE} no card ${ISSUE_ID}${PROJECT_HINT} no Plane. Diretório de trabalho: ${TARGET_CWD}. Leia o card com 'planecli --no-cache wi show ${ISSUE_ID}' e siga seu protocolo.${REPORT_HINT}"
     fi
 
-    echo "==> Card: ${ISSUE_ID} | Estado: ${STATE:-forçado} | Agente: ${ROLE} (template=${TEMPLATE}, workspace=${WS_MODE})"
+    echo "==> Card: ${ISSUE_ID} | Estado: ${STATE:-forçado} | Agente: ${ROLE} (template=${TEMPLATE}, workspace=${WS_MODE}, runtime=${RT})"
     [[ "${USE_FALLBACK}" -eq 1 ]] && echo "==> Fallback: ${FB_CMD} | modelo=${FB_MODEL}"
     echo "==> CWD:  ${TARGET_CWD}"
-    echo "==> Herdr terminal: ${TERM_NAME}"
+    echo "==> Terminal/Pane: ${TERM_NAME}"
 
-    hc run --bg --name "${TERM_NAME}" --cwd "${TARGET_CWD}" \
-      --label "devos_role=${ROLE}" \
-      --label "devos_issue=${ISSUE_ID}" \
-      --label "devos_fallback=${USE_FALLBACK}" \
-      --label "devos_repo=${REPO_DIR}" \
-      "${TEMPLATE}" "${TASK_PROMPT}"
-
-    if [[ "${OPEN_PANE}" -eq 1 ]]; then
-      herdr_attach_pane "${TERM_NAME}" auto || true
-    fi
-
-    if [[ "${ATTACH}" -eq 1 ]]; then
-      exec hc attach "${TERM_NAME}"
+    if [[ "${RT}" == "herdr" ]]; then
+      START_ARGS=(
+        python3 "${HERDR_RT}" --runtime herdr start
+        --name "${TERM_NAME}"
+        --role "${ROLE}"
+        --template-path "${TEMPLATE_PATH}"
+        --template-name "${TEMPLATE}"
+        --cwd "${TARGET_CWD}"
+        --repo "${REPO_DIR}"
+        --issue "${ISSUE_ID}"
+        --mode worker
+        --prompt "${TASK_PROMPT}"
+      )
+      [[ "${USE_FALLBACK}" -eq 1 ]] && START_ARGS+=(--fallback)
+      [[ "${OPEN_PANE}" -eq 0 ]] && START_ARGS+=(--no-pane)
+      [[ "${ATTACH}" -eq 1 ]] && START_ARGS+=(--attach)
+      RES_JSON="$("${START_ARGS[@]}")"
+      PANE_ID="$(python3 -c 'import json,sys; print(json.load(sys.stdin).get("pane_id",""))' <<< "${RES_JSON}")"
+      echo "Agente iniciado no Herdr TUI (nome=${TERM_NAME}, pane=${PANE_ID})."
     else
-      echo "Agente iniciado. Acompanhe no pane do Herdr ou via: hc attach ${TERM_NAME}"
+      if hc get "${TERM_NAME}" >/dev/null 2>&1; then
+        OLD_STATE="$(hc get "${TERM_NAME}" --json | python3 -c 'import json,sys; print(json.load(sys.stdin).get("state",""))')"
+        if [[ "${OLD_STATE}" == "finished" ]]; then
+          hc rm "${TERM_NAME}" >/dev/null 2>&1 || true
+        fi
+      fi
+      hc run --bg --name "${TERM_NAME}" --cwd "${TARGET_CWD}" \
+        --label "devos_role=${ROLE}" \
+        --label "devos_issue=${ISSUE_ID}" \
+        --label "devos_fallback=${USE_FALLBACK}" \
+        --label "devos_repo=${REPO_DIR}" \
+        "${TEMPLATE}" "${TASK_PROMPT}"
+
+      if [[ "${OPEN_PANE}" -eq 1 ]]; then
+        python3 "${HERDR_RT}" --runtime hc hc-attach-pane "${TERM_NAME}" --mode auto || true
+      fi
+      if [[ "${ATTACH}" -eq 1 ]]; then
+        exec hc attach "${TERM_NAME}"
+      else
+        echo "Agente iniciado. Acompanhe no pane do Herdr ou via: hc attach ${TERM_NAME}"
+      fi
     fi
     ;;
 

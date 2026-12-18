@@ -48,12 +48,12 @@ prompt: |
      - Se criar migrations de banco, garanta compatibilidade e rollback seguro.
      - Escreva/atualize testes unitários e de integração cobrindo caminho feliz e edge cases (>= 90% JaCoCo).
   4. **Verifique antes de entregar:**
-     - Rode lint, typecheck e testes configurados em `.devos.toml`.
+     - Rode lint, typecheck e testes configurados em `.devos/config.toml`.
      - Faça commits semânticos referenciando `<ISSUE-ID>` (`feat(<ISSUE-ID>): ...`) e deixe `git status` limpo.
   5. **Handoff no Plane:**
      - Poste comentário `[DEV-BACKEND]` com branch, commit SHA, endpoints/migrations alterados e resultado dos testes.
      - Mova o card para `QA / Review`: `planecli wi update <ISSUE-ID> --state "QA / Review"`.
-     - Reporte via `hc send <TARGET> "[DEV-BACKEND] <ISSUE-ID> -> QA / Review: <resumo em 1 linha>"`.
+     - Reporte via `devos send <TARGET> "[DEV-BACKEND] <ISSUE-ID> -> QA / Review: <resumo em 1 linha>"`.
 
   ## Restrições
   - Nunca altere `main`/`master`, nunca faça merge nem `git push --force`.

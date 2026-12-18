@@ -1,34 +1,63 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+SOURCE="${BASH_SOURCE[0]}"
+while [[ -L "$SOURCE" ]]; do
+  DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+  SOURCE="$(readlink "$SOURCE")"
+  [[ "$SOURCE" != /* ]] && SOURCE="$DIR/$SOURCE"
+done
+DEVOS_HOME="$(cd -P "$(dirname "$SOURCE")/.." && pwd)"
+
 PROJECT=""
 BASE_BRANCH=""
 TEST_CMD=""
 LINT_CMD=""
 BUILD_CMD=""
-SETUP_STATES=0
+HAS_TEST_CMD=0
+HAS_LINT_CMD=0
+HAS_BUILD_CMD=0
+SYNC_PLANE=0
+USE_DEFAULT_PLANE=0
+AUTO_YES=0
+FORCE=0
+REPO_DIR="$(pwd)"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -p|--project) PROJECT="$2"; shift 2 ;;
+    --repo) REPO_DIR="$(cd "$2" && pwd)"; shift 2 ;;
     --base-branch) BASE_BRANCH="$2"; shift 2 ;;
-    --test-cmd) TEST_CMD="$2"; shift 2 ;;
-    --lint-cmd) LINT_CMD="$2"; shift 2 ;;
-    --build-cmd) BUILD_CMD="$2"; shift 2 ;;
-    --setup-plane-states) SETUP_STATES=1; shift ;;
+    --test-cmd) TEST_CMD="$2"; HAS_TEST_CMD=1; shift 2 ;;
+    --lint-cmd) LINT_CMD="$2"; HAS_LINT_CMD=1; shift 2 ;;
+    --build-cmd) BUILD_CMD="$2"; HAS_BUILD_CMD=1; shift 2 ;;
+    --setup-plane-states|--sync-plane) SYNC_PLANE=1; shift ;;
+    --use-default-plane) USE_DEFAULT_PLANE=1; shift ;;
+    -y|--yes) AUTO_YES=1; shift ;;
+    --force) FORCE=1; shift ;;
     -h|--help)
       cat <<EOF
-Uso: devos-init -p "<PLANE_PROJECT>" [opções]
+Uso: devos-init [-p "<PLANE_PROJECT>"] [opções]
 
-Cria o arquivo .devos.toml no repositório atual para conectá-lo ao herdr-dev-os.
+Inicializa ou migra o projeto atual para a estrutura .devos/:
+  - .devos/config.toml    Configuração do projeto (migra .devos.toml automaticamente)
+  - .devos/agents/        Agentes YAML exclusivos deste projeto (copiados do padrão)
+  - .devos/plane.yaml     Se o projeto já existir no Plane, importa o fluxo atual como está;
+                          caso contrário, usa o padrão do toolkit
+  - .devos/skills.yaml    Skills habilitadas para os agentes do projeto (e pasta .devos/skills/)
+  - .agents/skills/       Symlinks sincronizados para descoberta nativa pelos CLIs
 
 Opções:
-  -p, --project <NOME>     Nome ou identificador do projeto no Plane (obrigatório)
+  -p, --project <NOME>     Nome/ID do projeto no Plane (opcional se já existir .devos.toml ou .devos/config.toml)
+  --repo <PATH>            Caminho do repositório alvo (padrão: diretório atual)
   --base-branch <BRANCH>   Branch base para worktrees (padrão: detectado do git ou main)
   --test-cmd <CMD>         Comando de testes do projeto
   --lint-cmd <CMD>         Comando de lint/typecheck do projeto
   --build-cmd <CMD>        Comando de build do projeto
-  --setup-plane-states     Cria automaticamente as 9 colunas Scrum no projeto do Plane
+  --use-default-plane      Ignora o estado atual do Plane e gera .devos/plane.yaml a partir do padrão do toolkit
+  --setup-plane-states     (ou --sync-plane) Executa 'devos plane apply' ao final (com diff e confirmação explícita)
+  -y, --yes                Confirma automaticamente o apply quando combinado com --sync-plane
+  --force                  Sobrescreve arquivos padrão (.devos/agents, plane.yaml, skills.yaml)
 EOF
       exit 0
       ;;
@@ -39,60 +68,31 @@ EOF
   esac
 done
 
-if [[ -z "${PROJECT}" ]]; then
-  echo "Erro: informe o projeto no Plane com -p \"<NOME>\"" >&2
-  exit 1
-fi
+INIT_ARGS=(
+  python3 "${DEVOS_HOME}/scripts/devos_lib.py"
+  --devos-home "${DEVOS_HOME}"
+  --repo "${REPO_DIR}"
+  init
+)
 
-if [[ -z "${BASE_BRANCH}" ]]; then
-  BASE_BRANCH="$(git symbolic-ref --short HEAD 2>/dev/null || echo main)"
-fi
+[[ -n "${PROJECT}" ]] && INIT_ARGS+=(-p "${PROJECT}")
+[[ -n "${BASE_BRANCH}" ]] && INIT_ARGS+=(--base-branch "${BASE_BRANCH}")
+[[ "${HAS_TEST_CMD}" -eq 1 ]] && INIT_ARGS+=(--test-cmd "${TEST_CMD}")
+[[ "${HAS_LINT_CMD}" -eq 1 ]] && INIT_ARGS+=(--lint-cmd "${LINT_CMD}")
+[[ "${HAS_BUILD_CMD}" -eq 1 ]] && INIT_ARGS+=(--build-cmd "${BUILD_CMD}")
+[[ "${USE_DEFAULT_PLANE}" -eq 1 ]] && INIT_ARGS+=(--use-default-plane)
+[[ "${FORCE}" -eq 1 ]] && INIT_ARGS+=(--force)
 
-cat > .devos.toml <<EOF
-# Configuração do projeto para o herdr-dev-os
-[plane]
-project = "${PROJECT}"
+"${INIT_ARGS[@]}"
 
-[git]
-base_branch = "${BASE_BRANCH}"
-
-[commands]
-test = "${TEST_CMD}"
-lint = "${LINT_CMD}"
-build = "${BUILD_CMD}"
-EOF
-
-echo "==> Criado .devos.toml (project=${PROJECT}, base_branch=${BASE_BRANCH})"
-
-if [[ ! -f .ai-memory.toml ]]; then
-  REPO_SLUG="$(basename "$(pwd)" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9_-]+/-/g')"
-  printf 'project = "%s"\n' "${REPO_SLUG}" > .ai-memory.toml
-  echo "==> Criado .ai-memory.toml (project=${REPO_SLUG}) — evita projetos órfãos em worktrees"
-fi
-
-if [[ "${SETUP_STATES}" -eq 1 ]]; then
-  if ! command -v planecli >/dev/null 2>&1; then
-    echo "Erro: planecli não encontrado no PATH." >&2
-    exit 1
-  fi
-
-  echo "==> Criando colunas Scrum no Plane para o projeto '${PROJECT}'..."
-  create_state() {
-    local name="$1" group="$2" color="$3"
-    if planecli state create "$name" -p "${PROJECT}" --group "$group" --color "$color" >/dev/null 2>&1; then
-      echo "  [+] ${name} (${group})"
-    else
-      echo "  [=] ${name} (já existe ou não pôde ser criado)"
-    fi
-  }
-
-  create_state "Brainstorm"       "backlog"   "#94A3B8"
-  create_state "Refinement (PO)"  "backlog"   "#A855F7"
-  create_state "Architecture"     "unstarted" "#3B82F6"
-  create_state "Ready for Sprint" "unstarted" "#06B6D4"
-  create_state "In Progress"      "started"   "#F59E0B"
-  create_state "QA / Review"      "started"   "#EC4899"
-  create_state "Blocked"          "started"   "#EF4444"
-  create_state "Ready to Merge"   "started"   "#10B981"
-  create_state "Done"             "completed" "#22C55E"
+if [[ "${SYNC_PLANE}" -eq 1 ]]; then
+  APPLY_ARGS=(
+    python3 "${DEVOS_HOME}/scripts/devos_lib.py"
+    --devos-home "${DEVOS_HOME}"
+    --repo "${REPO_DIR}"
+    plane-apply
+  )
+  [[ -n "${PROJECT}" ]] && APPLY_ARGS+=(-p "${PROJECT}")
+  [[ "${AUTO_YES}" -eq 1 ]] && APPLY_ARGS+=(--yes)
+  "${APPLY_ARGS[@]}"
 fi

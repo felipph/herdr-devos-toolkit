@@ -1,0 +1,28 @@
+# Skills disponíveis para os agentes neste projeto (copiado para .devos/skills.yaml no devos-init)
+# Ordem de resolução: .devos/skills/<nome> -> <DEVOS_HOME>/skills/<nome> -> ~/.agents/skills/<nome>
+
+# Sincroniza symlinks das skills habilitadas em <repo>/.agents/skills/ para descoberta nativa por CLIs
+sync_to_repo: true
+
+# Inclui automaticamente toda skill local criada em .devos/skills/<nome>/SKILL.md
+inherit_all_local: true
+
+# Allowlist base de skills obrigatórias/habilitadas para todos os agentes deste projeto
+# Exemplo:
+# skills:
+#   - tdd
+#   - code-review
+skills: []
+
+# Skills opcionais: incluídas automaticamente se existirem localmente ou em ~/.agents/skills (sem aviso se ausentes)
+optional_skills:
+  - plane-cli
+
+# Ajustes por agente (opcional):
+# agents:
+#   dev-backend:
+#     add: [tdd, psql]
+#     remove: []
+#   po:
+#     only: [grilling]
+agents: {}

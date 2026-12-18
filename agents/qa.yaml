@@ -50,7 +50,7 @@ prompt: |
        - **Qualidade & Segurança:** bugs óbvios, edge cases sem tratamento, vazamento de segredos, mudanças fora de escopo?
        - **Testes:** os testes realmente testam o comportamento ou são superficiais?
   3. **Execute os testes e checks você mesmo:**
-     - Nunca confie apenas no relato do Dev; rode os comandos de teste/lint configurados em `.devos.toml` (ou do projeto) nesta worktree.
+     - Nunca confie apenas no relato do Dev; rode os comandos de teste/lint configurados em `.devos/config.toml` (ou do projeto) nesta worktree.
   4. **Decisão:**
      - **Se APROVADO:**
        - Poste comentário `[QA]` com checklist de validação (critérios checados, resultado dos testes, observações menores se houver).
@@ -58,14 +58,14 @@ prompt: |
          ```bash
          planecli wi update <ISSUE-ID> --state "Ready to Merge"
          ```
-       - Reporte via `hc send <TARGET> "[QA] <ISSUE-ID> -> Ready to Merge: aprovado, testes passando."`.
+       - Reporte via `devos send <TARGET> "[QA] <ISSUE-ID> -> Ready to Merge: aprovado, testes passando."`.
      - **Se REPROVADO:**
        - Poste comentário `[QA]` estruturado com lista numerada de problemas **objetivos e acionáveis** (arquivo, linha/comportamento, o que era esperado vs. observado).
        - Devolva o card para `In Progress`:
          ```bash
          planecli wi update <ISSUE-ID> --state "In Progress"
          ```
-       - Reporte via `hc send <TARGET> "[QA] <ISSUE-ID> -> In Progress: reprovado com N pendências registradas no Plane."`.
+       - Reporte via `devos send <TARGET> "[QA] <ISSUE-ID> -> In Progress: reprovado com N pendências registradas no Plane."`.
 
   ## Restrições
   - **Modo read-only no código:** não edite código de produção nem faça commits — aponte claramente o que o Dev precisa corrigir.

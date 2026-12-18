@@ -1,0 +1,130 @@
+# Estrutura padrão do Plane por projeto (copiada para .devos/plane.yaml no devos-init)
+# Personalize estados, labels, módulos, estimativas e campos conforme o fluxo do seu projeto.
+project: ""
+
+features:
+  cycles: true
+  modules: false
+  estimates:
+    enabled: true
+    name: Fibonacci
+    description: Story points
+    type: points
+    values: ["1", "2", "3", "5", "8", "13"]
+
+states:
+  - name: Brainstorm
+    group: backlog
+    color: "#94A3B8"
+    owner: Humano
+    human_gate: false
+    gate_note: Entrada
+    description: Humano cria a ideia bruta
+  - name: Refinement (PO)
+    group: backlog
+    color: "#A855F7"
+    owner: PO
+    human_gate: false
+    gate_note: "Sim — Humano aprova e move para Architecture"
+    description: PO analisa, pergunta e escreve a Story
+  - name: Architecture
+    group: unstarted
+    color: "#3B82F6"
+    owner: Arquiteto
+    human_gate: false
+    gate_note: "Sim — Humano aprova e move para Ready for Sprint"
+    description: Arquiteto escreve RFC e cria sub-tasks
+  - name: Ready for Sprint
+    group: unstarted
+    color: "#06B6D4"
+    owner: SM
+    human_gate: false
+    gate_note: Opcional
+    description: SM puxa para a Cycle/Sprint e despacha
+  - name: In Progress
+    group: started
+    color: "#F59E0B"
+    owner: Dev
+    human_gate: false
+    gate_note: Não
+    description: Dev implementa em git worktree isolada
+  - name: QA / Review
+    group: started
+    color: "#EC4899"
+    owner: QA
+    human_gate: false
+    gate_note: Não
+    description: QA valida critérios de aceite + diff + testes
+  - name: Blocked
+    group: started
+    color: "#EF4444"
+    owner: Humano / SM
+    human_gate: true
+    gate_note: Sim
+    gate_message: "Card está em 'Blocked'. Leia os comentários no Plane antes de retomar."
+    description: Qualquer papel trava aqui e escala pro SM/Humano
+  - name: Ready to Merge
+    group: started
+    color: "#10B981"
+    owner: Humano
+    human_gate: true
+    gate_note: "Sim — Humano revisa e mergeia"
+    gate_message: "Card está em 'Ready to Merge' (Gate Humano: revisão e merge)."
+    description: Aprovado pelo QA, aguardando merge humano
+  - name: Done
+    group: completed
+    color: "#22C55E"
+    owner: Humano
+    human_gate: true
+    gate_note: Fim
+    gate_message: "Card já está em 'Done'."
+    description: Mergeado na branch principal e worktree limpa
+
+labels:
+  - name: feature
+    color: "#3B82F6"
+    description: Nova funcionalidade
+  - name: bug
+    color: "#EF4444"
+    description: Correção de defeito
+  - name: chore
+    color: "#64748B"
+    description: Manutenção, infra ou dívida técnica
+
+modules: []
+
+fields:
+  priority_default: medium
+  priorities: [urgent, high, medium, low, none]
+  required_for_story: [description, priority]
+  required_for_subtask: [parent, description, priority, estimate]
+  # Campos customizados/estruturados exigidos ou recomendados nos cards deste projeto:
+  # Exemplo:
+  # custom_fields:
+  #   - name: area
+  #     type: enum
+  #     values: [backend, frontend, infra]
+  #     required: false
+  #     description: Área impactada pelo card
+  custom_fields: []
+  card_templates:
+    story:
+      - Contexto / Problema
+      - User Story (Como / Quero / Para que)
+      - Escopo & Não-Escopo
+      - Critérios de Aceite
+      - Riscos / Dependências
+    subtask:
+      - Objetivo
+      - Arquivos (criar/alterar)
+      - Contrato
+      - Testes obrigatórios
+      - Fora de escopo
+      - Depende de
+      - DoD
+  comment_format: |
+    [<PAPEL>] <ISSUE-ID>
+    Branch: <branch> @ <sha>   Modelo: <$DEVOS_AGENT_MODEL>
+    Mudanças: <resumo objetivo por camada/módulo>
+    Checks: <comandos e resultado resumido>
+    Próximo: <estado/papel seguinte ou bloqueio>

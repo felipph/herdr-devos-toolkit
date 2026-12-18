@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Wrapper executado pelos templates do Herdr para:
-# 1. Injetar a identidade individual do agente no Plane (PLANE_API_KEY)
-# 2. Resolver o modelo de IA em runtime (DEVOS_MODEL > .devos.toml [models] > YAML default)
-# 3. Bloquear execução acidental de agentes worktree em main/master
+# Wrapper executado pelos templates do Herdr (TUI e hc) para:
+# 1. Bloquear execução acidental de agentes worktree na branch principal
+# 2. Injetar a identidade individual do agente no Plane (PLANE_API_KEY, por email ou nome)
+# 3. Resolver o modelo de IA em runtime (DEVOS_MODEL > .devos/config.toml > YAML default)
 
 SOURCE="${BASH_SOURCE[0]}"
 while [[ -L "$SOURCE" ]]; do
@@ -15,7 +15,7 @@ done
 DEVOS_HOME="$(cd -P "$(dirname "$SOURCE")/.." && pwd)"
 
 if [[ $# -lt 2 ]]; then
-  echo "Uso: devos-agent-exec <agent-name> [--default-model <m>] [--model-flag <f>] [--ws-mode <repo|worktree>] -- <command...>" >&2
+  echo "Uso: devos-agent-exec <agent-name> [--default-model <m>] [--model-flag <f>] [--ws-mode <repo|worktree>] [--plane-email <email>] -- <command...>" >&2
   exit 1
 fi
 
@@ -25,12 +25,14 @@ shift
 DEFAULT_MODEL=""
 MODEL_FLAG="--model"
 WS_MODE="repo"
+PLANE_EMAIL=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --default-model) DEFAULT_MODEL="$2"; shift 2 ;;
     --model-flag)    MODEL_FLAG="$2"; shift 2 ;;
     --ws-mode)       WS_MODE="$2"; shift 2 ;;
+    --plane-email)   PLANE_EMAIL="$2"; shift 2 ;;
     --)              shift; break ;;
     *)               break ;;
   esac
@@ -56,39 +58,39 @@ elif [[ "${AGENT_NAME}" == *-fallback ]]; then
   IS_FALLBACK=1
 fi
 
-TOKEN_FILE="${DEVOS_HOME}/secrets/plane-tokens/${BASE_AGENT}.token"
+TOKENS_DIR="${DEVOS_HOME}/secrets/plane-tokens"
+TOKEN_FILE=""
+if [[ -n "${PLANE_EMAIL}" ]]; then
+  EMAIL_KEY="$(printf '%s' "${PLANE_EMAIL}" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9._-]+/_/g; s/^_+|_+$//g')"
+  if [[ -f "${TOKENS_DIR}/by-email/${EMAIL_KEY}.token" ]]; then
+    TOKEN_FILE="${TOKENS_DIR}/by-email/${EMAIL_KEY}.token"
+  fi
+fi
+if [[ -z "${TOKEN_FILE}" && -f "${TOKENS_DIR}/${BASE_AGENT}.token" ]]; then
+  TOKEN_FILE="${TOKENS_DIR}/${BASE_AGENT}.token"
+fi
+
 export DEVOS_AGENT_NAME="${AGENT_NAME}"
 export DEVOS_BASE_AGENT="${BASE_AGENT}"
 export DEVOS_IS_FALLBACK="${IS_FALLBACK}"
 export DEVOS_AGENT_CLI="${1:+$(basename "$1")}"
 
-if [[ -f "${TOKEN_FILE}" ]]; then
+if [[ -n "${TOKEN_FILE}" && -f "${TOKEN_FILE}" ]]; then
   PLANE_API_KEY="$(tr -d '\r\n' < "${TOKEN_FILE}")"
   export PLANE_API_KEY
 fi
 
-# 3. Resolução de modelo em runtime: DEVOS_MODEL > .devos.toml > YAML default
-# Em modo fallback, NÃO herda [models][BASE_AGENT] (que é o modelo primário sem créditos);
-# aceita [fallback_models][BASE_AGENT|AGENT_NAME] ou [models][AGENT_NAME] explícito.
+# 3. Resolução de modelo em runtime: DEVOS_MODEL > .devos/config.toml (ou .devos.toml) > YAML default
 RESOLVED_MODEL="${DEVOS_MODEL:-}"
-if [[ -z "${RESOLVED_MODEL}" && -f ".devos.toml" ]]; then
-  RESOLVED_MODEL="$(python3 - "${AGENT_NAME}" "${BASE_AGENT}" "${IS_FALLBACK}" <<'PY'
-import sys, tomllib
-try:
-    with open(".devos.toml", "rb") as f:
-        data = tomllib.load(f)
-    agent_name, base_agent, is_fallback = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
-    models = data.get("models") or {}
-    if is_fallback:
-        fb_models = data.get("fallback_models") or {}
-        val = fb_models.get(agent_name) or fb_models.get(base_agent) or models.get(agent_name) or ""
-    else:
-        val = models.get(agent_name) or models.get(base_agent) or ""
-    print(str(val).strip())
-except Exception:
-    pass
-PY
-)"
+if [[ -z "${RESOLVED_MODEL}" ]]; then
+  RESOLVE_ARGS=(
+    python3 "${DEVOS_HOME}/scripts/devos_lib.py"
+    --devos-home "${DEVOS_HOME}"
+    --repo "$(pwd)"
+    resolve-model "${AGENT_NAME}" "${BASE_AGENT}"
+  )
+  [[ "${IS_FALLBACK}" -eq 1 ]] && RESOLVE_ARGS+=(--fallback)
+  RESOLVED_MODEL="$("${RESOLVE_ARGS[@]}" 2>/dev/null || true)"
 fi
 if [[ -z "${RESOLVED_MODEL}" ]]; then
   RESOLVED_MODEL="${DEFAULT_MODEL}"

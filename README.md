@@ -1,8 +1,8 @@
 # herdr-dev-os
 
-Equipe completa de desenvolvimento de software em **Scrum** rodando sobre o **Herdr (`hc`)**, com o **Plane** (`planecli`) como fonte de verdade (*Source of Truth*) e **git worktrees** para isolamento de código.
+Equipe completa de desenvolvimento de software em **Scrum** rodando sobre o **Herdr** (suporte nativo ao **Herdr TUI (`herdr`)** no terminal e ao **Herdr GUI (`hc` / `herdr-app`)**), com o **Plane** (`planecli`) como fonte de verdade (*Source of Truth*) e **git worktrees** para isolamento de código.
 
-Cada agente é definido de forma independente em **YAML** na pasta `agents/` — sem variáveis de ambiente. Você pode acionar os agentes **pelo estado do card no Plane** (`devos run <ID>`) ou **conversar com o agente gerente** (`devos manager`) para refinar ideias e distribuir tarefas.
+A instalação do toolkit prepara os padrões globais (`agents/`, `defaults/plane.yaml`, `defaults/skills.yaml`), enquanto cada projeto alvo mantém sua própria configuração consolidada em **`.devos/`** (agentes, estrutura do Plane, skills e config) — e o workflow sempre obedece à configuração do projeto atual.
 
 ## Tutoriais Práticos (Passo a Passo)
 
@@ -28,10 +28,13 @@ herdr-dev-os/
 │   ├── qa.yaml             # QA / Code Reviewer
 │   ├── security.yaml       # Security Reviewer (AppSec, read-only)
 │   └── devops.yaml         # DevOps / SRE
-├── protocols/              # Regras compartilhadas injetadas nos agentes
-│   ├── plane-protocol.md   # Estados do board, comandos planecli e tags
+├── defaults/               # Padrões copiados para .devos/ de novos projetos (devos-init)
+│   ├── plane.yaml          # Estrutura padrão do Plane (estados, labels, módulos, estimativas, campos)
+│   └── skills.yaml         # Allowlist padrão de skills por projeto
+├── protocols/              # Regras compartilhadas injetadas nos agentes (sobrescrevíveis em .devos/protocols/)
+│   ├── plane-protocol.md   # Renderiza dinamicamente a estrutura de .devos/plane.yaml
 │   ├── git-worktree.md     # Convenção de branches e worktrees
-│   ├── handoff.md          # Comunicação curta via hc send e escalonamento
+│   ├── handoff.md          # Comunicação curta via devos send (Herdr TUI e hc) e escalonamento
 │   └── memory-protocol.md  # Uso da memória persistente compartilhada (ai-memory)
 ├── plane/                  # Plane Community self-hosted (Docker Compose)
 │   ├── docker-compose.yml  # Volumes mapeados em subpastas locais ./data/*
@@ -45,12 +48,14 @@ herdr-dev-os/
 │       ├── proxy/{config,data}/
 │       └── logs/{api,worker,beat-worker,migrator}/
 ├── scripts/
-│   ├── install.sh                 # Compila agents/*.yaml -> Herdr + instala CLIs e skill
-│   ├── devos                      # CLI principal (manager, run, agents, board, plane)
-│   ├── devos-init.sh              # Inicializa .devos.toml + cria 9 colunas no Plane
-│   ├── worktree.sh                # Helper devos-worktree (create, path, ls, remove)
-│   ├── run-agent.sh               # Wrapper devos-agent-exec (injeta PLANE_API_KEY do agente)
-│   └── plane-provision-agents.sh  # Provisiona usuários + tokens dos agentes no Plane
+│   ├── devos_lib.py               # Motor de contexto por projeto, migração .devos.toml -> .devos/, Plane e skills
+│   ├── herdr_runtime.py           # Driver unificado para Herdr TUI ('herdr') e Herdr Core/GUI ('hc'/'herdr-app')
+│   ├── install.sh                 # Instala padrões globais + CLIs e migra/atualiza projetos registrados
+│   ├── devos                      # CLI principal (init, manager, run, agents, skills, plane, ps, send, read, kill)
+│   ├── devos-init.sh              # Inicializa/migra .devos/ no repositório alvo e sincroniza estrutura do Plane
+│   ├── worktree.sh                # Helper devos-worktree (create, path, ls, remove) + sync de skills na worktree
+│   ├── run-agent.sh               # Wrapper devos-agent-exec (injeta PLANE_API_KEY e resolve modelo por projeto)
+│   └── plane-provision-agents.sh  # Provisiona usuários + tokens dos agentes do projeto no Plane
 ├── secrets/                # Tokens individuais dos agentes (gitignored, chmod 600)
 ├── templates/              # Templates .md compilados pro Herdr (gitignored)
 └── tools/                  # Ferramentas clonadas localmente, ex: plane-cli (gitignored)
@@ -209,20 +214,38 @@ devos memory status
 
 ---
 
-## 4. Conectando um Repositório Alvo
+## 4. Conectando um Repositório Alvo (Configuração por Projeto em `.devos/`)
 
-Dentro de qualquer repositório onde você queira usar o time Scrum:
+Dentro de qualquer repositório onde você queira usar o time:
 
 ```bash
 cd /caminho/do/seu-projeto
 devos-init -p "NomeDoProjetoNoPlane" \
   --test-cmd "npm test" \
   --lint-cmd "npm run lint" \
-  --setup-plane-states
+  --sync-plane
 ```
 
-Isso cria `.devos.toml` no repositório e cadastra as 9 colunas oficiais no projeto do Plane:
-`Brainstorm` → `Refinement (PO)` → `Architecture` → `Ready for Sprint` → `In Progress` → `QA / Review` → `Blocked` → `Ready to Merge` → `Done`.
+Isso cria (ou **migra automaticamente** a partir de `.devos.toml`, preservando configurações existentes) a estrutura consolidada `.devos/`:
+
+```text
+seu-projeto/
+├── .devos/
+│   ├── config.toml     # Configuração do projeto (plane, git, commands, models, fallback_models, runtime)
+│   ├── agents/         # Agentes YAML exclusivos deste projeto (customizáveis livremente)
+│   ├── plane.yaml      # Estados, gates humanos, labels, módulos, estimativas e campos do Plane deste projeto
+│   ├── skills.yaml     # Allowlist de skills do projeto (e overrides por agente)
+│   ├── skills/         # Skills locais do projeto (<nome>/SKILL.md)
+│   ├── protocols/      # (opcional) Sobrescritas de protocolos para este projeto
+│   └── templates/      # Templates compilados (<projeto>--<agente>.md, gitignored)
+└── .agents/skills/     # Symlinks gerenciados pelo devos para descoberta nativa pelos CLIs
+```
+
+- **Projetos já existentes no Plane:** ao rodar `devos-init -p "<PROJETO>"`, o instalador verifica automaticamente como o projeto já está configurado no Plane (estados, labels, módulos e features) e **adota o fluxo existente como está** em `.devos/plane.yaml` (sem sobrescrever). Se o projeto for novo, usa `defaults/plane.yaml`.
+- **Aplicando alterações no Plane com segurança:** se você editar `.devos/plane.yaml` (criar/remover status, mudar cores/grupos, labels, módulos ou estimativas), use `devos plane diff` para inspecionar o plano e `devos plane apply` para aplicar — o comando verifica o estado atual no Plane e exige **confirmação explícita** de tudo que será criado, atualizado ou removido (exigindo digitar `aplicar` quando houver remoções).
+- **Customizando agentes e skills:** edite `.devos/agents/*.yaml` ou `.devos/skills.yaml` e rode `devos agents reload` (e `devos plane sync-agents` se alterou emails de agentes).
+- **Migração automática:** se um projeto já usava `.devos.toml`, rodar `devos-init` (mesmo sem `-p`) ou `./scripts/install.sh --project-dir /caminho/do/projeto` migra tudo para `.devos/` sem perder modelos/comandos já configurados.
+- **Herdr TUI (`herdr`) vs Herdr GUI (`hc` / `herdr-app`):** o `devos` detecta automaticamente se você está dentro do **Herdr TUI** (`HERDR_ENV=1`) ou usando `hc`/`herdr-app` (pode forçar com `DEVOS_RUNTIME=herdr|hc` ou `--runtime`). Confira com `devos runtime`.
 
 ---
 
@@ -260,32 +283,39 @@ devos run AIF-1 --role security --attach
 ## 6. Referência Rápida de Comandos
 
 ```bash
-# Equipe e roteamento
-devos manager [--fallback]                     # abre/foca o Engineering Manager numa aba do Herdr (ou em modo fallback)
-devos run <ID> [--fallback] [--attach] [--no-pane] # aciona agente pelo estado (ou direto no fallback) e abre pane no Herdr
-devos run <ID> --role <agente> [--fallback]    # força um agente específico
+# Projeto e inicialização/migração
+devos init -p "<PROJETO>" [--sync-plane]       # inicializa ou migra .devos.toml -> .devos/
+devos runtime                                  # mostra runtime detectado (herdr TUI ou hc) e contexto do projeto
+
+# Equipe, skills e roteamento (respeitam .devos/ do projeto atual)
+devos manager [--fallback] [--runtime herdr|hc]
+devos run <ID> [--role <agente>] [--fallback] [--attach] [--no-pane]
 devos fallback <terminal> [--attach]           # encerra terminal sem créditos e reativa no fallback preservando CWD/worktree
 devos check-credits <terminal> [--json]        # detecta erro de créditos/cota no terminal (exit 42 se sem créditos)
-devos watch                                    # abre em panes divididos todos os agentes ativos sem pane
-devos agents ls                                # lista todos os agentes YAML, runners, fallbacks e gatilhos
-devos agents reload                            # recompila agents/*.yaml -> Herdr
-devos wait <term> [--issue <ID>] [--auto-fallback] # aguarda turno / mudança no Plane (e reativa fallback se sem créditos)
+devos wait <term> [--issue <ID>] [--auto-fallback]
+devos ps | ls                                  # lista agentes ativos (Herdr TUI ou hc)
+devos send <target> "<mensagem>"               # envia mensagem para agente (Herdr TUI ou hc)
+devos read <target> [--lines 60]               # lê saída recente (Herdr TUI ou hc)
+devos kill <target>                            # encerra e limpa agente (Herdr TUI ou hc)
+devos watch                                    # sincroniza panes no Herdr GUI ou lista panes ativos no Herdr TUI
+devos agents ls [--global]                     # lista agentes YAML do projeto (ou globais)
+devos agents reload [--global]                 # recompila templates + sincroniza .agents/skills/
+devos skills ls | sync [--global]              # lista ou sincroniza skills configuradas para o projeto
 devos board [PROJETO]                          # lista cards do Plane
 
 # Memória persistente (ai-memory)
 devos memory status | search "<termo>" | setup
 
-# Plane (Docker Compose + usuários dos agentes)
-devos plane up | down | status | logs | sync-agents
+# Plane (Docker Compose + usuários + estrutura por projeto)
+devos plane up | down | status | logs
+devos plane show                               # exibe a estrutura do Plane ativa (.devos/plane.yaml)
+devos plane pull                               # importa o estado atual do projeto no Plane para .devos/plane.yaml
+devos plane diff                               # mostra diff completo entre .devos/plane.yaml e o Plane (sem alterar)
+devos plane apply [--dry-run] [--yes]          # aplica alterações de .devos/plane.yaml no Plane com confirmação explícita
+devos plane sync-agents [--global]             # provisiona usuários/tokens dos agentes do projeto no Plane
 
 # Worktrees
 devos-worktree ls .
 devos-worktree create . <ID> [slug]
 devos-worktree remove . <ID>
-
-# Herdr (hc)
-hc ls --table                         # lista terminais/agentes ativos
-hc attach <nome>                      # entra no terminal (Ctrl+\ sai)
-hc read <nome> --lines 100            # lê histórico do terminal
-hc kill <nome> && hc rm <nome>        # encerra e limpa terminal
 ```
