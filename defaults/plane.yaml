@@ -1,3 +1,4 @@
+# yaml-language-server: $schema=../schemas/plane.schema.json
 # Estrutura padrão do Plane por projeto (copiada para .devos/plane.yaml no devos-init)
 # Personalize estados, labels, módulos, estimativas e campos conforme o fluxo do seu projeto.
 project: ""

@@ -13,7 +13,7 @@ Você tem **3 níveis de controle** (em ordem de precedência no `run-agent.sh`)
 DEVOS_MODEL=claude-opus-5-5-high devos run SYS-12 --role dev-backend
 ```
 
-### Nível 2 — Override por projeto (`.devos.toml` no repositório alvo)
+### Nível 2 — Override por projeto (`.devos/config.toml` no repositório alvo)
 Ideal se um projeto crítico (ex: pagamentos/auth) precisa de Opus em tudo, com fallback próprio por projeto:
 ```toml
 [models]
@@ -26,7 +26,7 @@ architect = "gemini-4-neon-high"
 ```
 > Nota: em modo fallback (`<agente>-fallback`), o `run-agent.sh` **não** herda `[models.<agente>]` (para evitar voltar ao modelo primário sem créditos). Ele respeita `DEVOS_MODEL`, depois `[fallback_models.<agente>]` (ou `[models.<agente>-fallback]`), e por fim o `runner.fallback.model` do YAML.
 
-### Nível 3 — Padrão global por agente (`agents/<nome>.yaml`) com Fallback
+### Nível 3 — Definição do agente (`.devos/agents/<nome>.yaml` por projeto, ou `agents/<nome>.yaml` global) com Fallback
 Cada agente pode declarar um `runner.fallback` com outro **code-agent** e/ou outro **modelo** (ex: `agy --dangerously-skip-permissions` + `gemini-4-neon-high`, ou `cursor-agent --trust --approve-mcps -f` + `grok-4.7-high`):
 ```yaml
 runner:
@@ -71,61 +71,90 @@ Quando um agente fica sem créditos / atinge limite de uso / cota (`out of credi
 
 ---
 
-## 2. Criando um Novo Agente Especialista
+## 2. Criando um Novo Agente Especialista (por Projeto ou Global)
 
-Quer adicionar, por exemplo, um `dev-mobile` ou `data-engineer`?
+Quer adicionar, por exemplo, um `dev-mobile` ou `data-engineer` **apenas no projeto atual**?
 
-1. Crie `agents/dev-mobile.yaml` copiando `agents/dev-frontend.yaml` e ajustando `name`, `description`, `plane.user` e `prompt`.
+1. Crie `.devos/agents/dev-mobile.yaml` copiando `.devos/agents/dev-frontend.yaml` e ajustando `name`, `description`, `plane.user` e `prompt`.
 2. Recarregue os templates e provisione o usuário dele no Plane:
    ```bash
    devos agents reload
    devos plane sync-agents
    ```
-3. Ele já aparece em `devos agents ls`, `hc templates` e já tem usuário + token próprios em todos os projetos do Plane!
+3. Ele já aparece em `devos agents ls` e possui usuário + token próprios no projeto!
+   *(Para tornar o especialista padrão em todos os futuros projetos, crie também em `agents/dev-mobile.yaml` no repositório do toolkit e rode `devos agents reload --global`.)*
 
 ---
 
-## 3. Adicionando Playbooks de Outras Stacks
+## 3. Adicionando Playbooks por Projeto e Outras Stacks
 
-Os playbooks ficam em `playbooks/` (já temos [java-spring.md](file:///home/felipph/Projects/herdr-dev-os/playbooks/java-spring.md) e [angular.md](file:///home/felipph/Projects/herdr-dev-os/playbooks/angular.md)).
-Para outra stack (ex: Python/FastAPI, Go, React/Next.js):
-1. Crie `playbooks/python-fastapi.md` definindo layout de pacotes, direção de dependências, anti-over-engineering e meta de cobertura.
-2. Referencie o playbook no `docs/architecture.md` do projeto alvo — o Arquiteto, os Devs e o QA passam a cobrar automaticamente.
+Cada projeto pode manter seus próprios playbooks em **`.devos/playbooks/*.md`** (descobertos e injetados automaticamente nos templates ao rodar `devos agents reload`), ou habilitar playbooks do catálogo global (`playbooks/` do toolkit) via `.devos/config.toml`:
+
+```toml
+[playbooks]
+enabled = ["java-spring", "angular"]
+```
+
+Você também pode copiar playbooks do catálogo no setup inicial:
+
+```bash
+devos init -p "Meu Sistema" --playbook java-spring --playbook angular
+devos playbooks ls
+```
+
+Para adicionar uma nova stack no projeto (ex.: Python/FastAPI, Go, React/Next.js):
+1. Crie `.devos/playbooks/python-fastapi.md` definindo layout de pacotes, direção de dependências, anti-over-engineering e meta de cobertura.
+2. Rode `devos agents reload` — o Arquiteto, os Devs e o QA recebem automaticamente o playbook do projeto.
 
 ---
 
-## 4. Lições de Campo & Troubleshooting (O que aprendemos na prática)
+## 4. Customizando Estrutura do Plane e Skills por Projeto
 
-### 4.1. Nunca rode 2 agentes editando os mesmos arquivos em paralelo
+- **Fluxo do Plane (`.devos/plane.yaml`):**
+  ```bash
+  devos plane show      # exibe estados, gates, labels e campos ativos
+  devos plane pull      # importa a configuração atual do projeto no Plane
+  devos plane diff      # mostra o plano de criação/atualização/remoção sem alterar nada
+  devos plane apply     # aplica no Plane com confirmação explícita
+  ```
+- **Skills (`.devos/skills.yaml` e `.devos/skills/<nome>/SKILL.md`):**
+  ```bash
+  devos skills ls       # lista skills habilitadas no projeto e por agente
+  devos skills sync     # sincroniza symlinks em .agents/skills/
+  ```
+
+---
+
+## 5. Lições de Campo & Troubleshooting (O que aprendemos na prática)
+
+### 5.1. Nunca rode 2 agentes editando os mesmos arquivos em paralelo
 - Se `Task A` e `Task B` editam `app.routes.ts` ou o mesmo módulo do backend, rode **uma após a outra** (ou deixe a `Task B` esperar o merge da `Task A`).
 - **Sinal saudável:** um bom agente avisa `Blocked` quando percebe que a dependência ainda não está na `main`. Nesse caso, estacione a task em `Ready for Sprint` e remova a worktree. Quando retomar, o `devos-worktree` reseta automaticamente branches vazias para a `main` atual.
 
-### 4.2. Agente "parece parado" no `devos wait`?
-- Use sempre **`devos wait <terminal> --issue <ID> --timeout 480`** (ele detecta tanto o fim do turno quanto a mudança de estado no Plane).
+### 5.2. Agente "parece parado" no `devos wait`?
+- Use sempre **`devos wait <terminal> --issue <ID> --timeout 480 --auto-fallback`** (ele detecta fim do turno, mudança de estado no Plane e falta de créditos).
 - Se der timeout, espreite antes de matar:
   ```bash
-  hc read <terminal> --lines 25
+  devos read <terminal> --lines 25
   git -C ../.worktrees/<repo>/<ID> status --short
   git -C ../.worktrees/<repo>/<ID> log -2 --oneline
   ```
-- Muitas vezes o agente já está rodando `mvn test` ou editando o último spec. Se precisar dar um empurrão sem entrar no terminal, use `hc send <terminal> "<instrução curta>"`.
+- Muitas vezes o agente já está rodando testes ou editando o último arquivo. Se precisar dar um empurrão sem entrar no terminal, use `devos send <terminal> "<instrução curta>"`.
 
-### 4.3. Conflito de porta em testes E2E (Playwright)
+### 5.3. Conflito de porta em testes E2E (Playwright)
 - Se você subiu a aplicação com `docker compose up -d` na porta `4200`, o Playwright (`ng serve` na porta `4200`) vai acusar porta ocupada.
 - **Solução:** rode `docker compose down` antes de rodar `npm run e2e` localmente, e suba novamente com `docker compose up -d --build` para a validação ao vivo.
 
-### 4.4. Cache do `planecli`
+### 5.4. Cache do `planecli`
 - Logo após outro agente atualizar um card, use sempre `planecli --no-cache wi show <ID>` ou `planecli --no-cache wi ls -p "<PROJETO>"` para garantir leitura fresca do servidor.
 
-### 4.5. Memória fragmentada entre worktrees (`ai-memory`)
+### 5.5. Memória fragmentada entre worktrees (`ai-memory`)
 - Como cada worktree fica em `../.worktrees/<repo>/<ISSUE-ID>`, sem o arquivo `.ai-memory.toml` o harness pode indexar memórias sob o nome `<ISSUE-ID>` em vez do nome do projeto.
-- **Solução obrigatória:** commite `project = "<nome-do-projeto>"` em `.ai-memory.toml` na raiz da `main` logo no setup inicial.
+- **Solução:** o `devos init` já cria `.ai-memory.toml` automaticamente com `project = "<repo-slug>"`; basta commitá-lo na `main`.
 
-### 4.6. Checando a saúde geral do ambiente em 10 segundos
+### 5.6. Checando a saúde geral do ambiente em 1 comando
 ```bash
-devos plane status          # containers do Plane de pé?
-planecli whoami             # CLI autenticado?
-devos agents ls             # agentes YAML + modelos + tokens [ok]?
-devos memory status         # servidor ai-memory saudável?
-hc ls --table               # algum terminal órfão sobrando?
+devos doctor                # diagnóstico unificado (ferramentas, .devos/, triggers, tokens, skills, Plane)
+devos runtime               # runtime detectado (herdr TUI ou hc) e contexto do projeto
+devos ps                    # algum agente/pane órfão sobrando?
 ```

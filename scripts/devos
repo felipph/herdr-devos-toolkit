@@ -24,6 +24,7 @@ Comandos:
     --role <nome>                                Força um agente específico de .devos/agents/<nome>.yaml
     --repo <PATH>                                Caminho do repositório alvo (padrão: diretório atual)
     --fallback                                   Inicia diretamente no runner/modelo de fallback do agente
+    --force                                      Ignora bloqueio de gate humano / estado final (ex: Done, Blocked)
     --attach                                     Conecta/foca no terminal do agente logo após subir
     --no-pane                                    Não divide pane (executa em background/aba sem foco)
     --runtime <auto|herdr|hc>                    Força backend Herdr TUI ('herdr') ou Core/GUI ('hc')
@@ -47,6 +48,8 @@ Comandos:
   devos agents <ls|reload> [--repo <P>] [--global]
                                                  Lista ou recompila agentes do projeto (.devos/agents) ou globais
   devos skills <ls|sync> [--repo <P>] [--global] Lista ou sincroniza skills do projeto (.devos/skills.yaml -> .agents/skills)
+  devos playbooks ls [--repo <P>] [--global]     Lista playbooks ativos do projeto (.devos/playbooks/) e catálogo do toolkit
+  devos doctor [--repo <P>] [--no-live] [--json] Diagnóstico completo do ambiente, projeto .devos/, Plane, skills e tokens
   devos plane <up|down|status|logs|sync-agents|pull|diff|apply|show>
                                                  Gerencia o Plane: importa estrutura existente ('pull'), mostra diff ('diff')
                                                  e aplica alterações de .devos/plane.yaml com confirmação explícita ('apply')
@@ -232,6 +235,46 @@ case "${SUBCMD}" in
         exit 1
         ;;
     esac
+    ;;
+
+  playbooks)
+    ACTION="${1:-ls}"
+    shift || true
+    REPO_DIR="$(pwd)"
+    GLOBAL_FLAG=()
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --repo)   REPO_DIR="$(cd "$2" && pwd)"; shift 2 ;;
+        --global) GLOBAL_FLAG=(--global); shift ;;
+        *)        echo "Opção desconhecida: $1" >&2; exit 1 ;;
+      esac
+    done
+    case "${ACTION}" in
+      ls)
+        python3 "${DEVOS_LIB}" --devos-home "${DEVOS_HOME}" --repo "${REPO_DIR}" "${GLOBAL_FLAG[@]}" playbooks-ls
+        ;;
+      *)
+        echo "Uso: devos playbooks ls [--repo <PATH>] [--global]" >&2
+        exit 1
+        ;;
+    esac
+    ;;
+
+  doctor)
+    REPO_DIR="$(pwd)"
+    GLOBAL_FLAG=()
+    EXTRA_FLAGS=()
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --repo)    REPO_DIR="$(cd "$2" && pwd)"; shift 2 ;;
+        --global)  GLOBAL_FLAG=(--global); shift ;;
+        --no-live) EXTRA_FLAGS+=(--no-live); shift ;;
+        --json)    EXTRA_FLAGS+=(--json); shift ;;
+        -c|--container) EXTRA_FLAGS+=(-c "$2"); shift 2 ;;
+        *)         echo "Opção desconhecida: $1" >&2; exit 1 ;;
+      esac
+    done
+    python3 "${DEVOS_LIB}" --devos-home "${DEVOS_HOME}" --repo "${REPO_DIR}" "${GLOBAL_FLAG[@]}" doctor "${EXTRA_FLAGS[@]}"
     ;;
 
   ps|ls)
@@ -695,6 +738,7 @@ print("\t".join([
     ATTACH=0
     OPEN_PANE=1
     USE_FALLBACK=0
+    FORCE_GATE=0
     PREFERRED_RT="auto"
 
     while [[ $# -gt 0 ]]; do
@@ -702,6 +746,7 @@ print("\t".join([
         --role)     FORCED_ROLE="$2"; shift 2 ;;
         --repo)     REPO_DIR="$(cd "$2" && pwd)"; shift 2 ;;
         --fallback) USE_FALLBACK=1; shift ;;
+        --force)    FORCE_GATE=1; shift ;;
         --attach)   ATTACH=1; shift ;;
         --no-pane)  OPEN_PANE=0; shift ;;
         --runtime)  PREFERRED_RT="$2"; shift 2 ;;
@@ -719,25 +764,33 @@ print("\t".join([
 
     STATE=""
     TITLE="task"
-    if [[ -z "${FORCED_ROLE}" ]]; then
-      if ! command -v planecli >/dev/null 2>&1; then
-        echo "Erro: planecli não encontrado. Instale planecli ou use --role <agente>." >&2
-        exit 1
-      fi
-      JSON_OUT="$(planecli --no-cache wi show "${ISSUE_ID}" --json)"
-      IFS=$'\t' read -r STATE PROJECT_UUID < <(python3 -c '
+    LABELS_CSV=""
+    HAVE_PLANE_CARD=0
+
+    if command -v planecli >/dev/null 2>&1; then
+      if JSON_OUT="$(planecli --no-cache wi show "${ISSUE_ID}" --json 2>/dev/null)" && [[ -n "${JSON_OUT}" ]]; then
+        HAVE_PLANE_CARD=1
+        IFS=$'\x1f' read -r STATE PROJECT_UUID LABELS_CSV < <(python3 -c '
 import json, sys
 data = json.load(sys.stdin)
 s = data.get("state_detail") or data.get("state_detail_name") or data.get("state_name") or data.get("state") or ""
 if isinstance(s, dict):
     s = s.get("name", "")
 proj = str(data.get("project") or "").strip()
-print(f"{str(s).strip()}\t{proj}")
+raw_labels = data.get("label_details") or data.get("labels_detail") or data.get("labels") or []
+lbls = []
+if isinstance(raw_labels, list):
+    for item in raw_labels:
+        if isinstance(item, dict) and item.get("name"):
+            lbls.append(str(item["name"]).strip())
+        elif isinstance(item, str) and item.strip():
+            lbls.append(item.strip())
+print(f"{str(s).strip()}\x1f{proj}\x1f" + ",".join(lbls))
 ' <<< "${JSON_OUT}")
-      if [[ "${STATE}" =~ ^[0-9a-fA-F-]{36}$ ]]; then
-        STATE_PROJECT="${PROJECT:-${PROJECT_UUID}}"
-        STATES_JSON="$(planecli --no-cache state ls -p "${STATE_PROJECT}" --json 2>/dev/null || echo '[]')"
-        STATE="$(python3 -c '
+        if [[ "${STATE}" =~ ^[0-9a-fA-F-]{36}$ ]]; then
+          STATE_PROJECT="${PROJECT:-${PROJECT_UUID}}"
+          STATES_JSON="$(planecli --no-cache state ls -p "${STATE_PROJECT}" --json 2>/dev/null || echo '[]')"
+          STATE="$(python3 -c '
 import json, sys
 target = sys.argv[1]
 states = json.load(sys.stdin)
@@ -747,20 +800,39 @@ for st in states:
         sys.exit(0)
 print(target)
 ' "${STATE}" <<< "${STATES_JSON}")"
-      fi
-      TITLE="$(python3 -c '
+        fi
+        TITLE="$(python3 -c '
 import json, sys
 data = json.load(sys.stdin)
 print((data.get("name") or data.get("title") or "task").replace("\n", " ").strip())
 ' <<< "${JSON_OUT}")"
-
-      # Gates humanos dinâmicos lidos de .devos/plane.yaml do projeto
-      if GATE_MSG="$(python3 "${DEVOS_LIB}" --devos-home "${DEVOS_HOME}" --repo "${REPO_DIR}" check-gate "${STATE}")"; then
-        echo "${ISSUE_ID}: ${GATE_MSG}"
-        echo "Se quiser acionar um agente manualmente, use: devos run ${ISSUE_ID} --role <agente>"
-        exit 0
+      elif [[ -z "${FORCED_ROLE}" ]]; then
+        echo "Erro: não foi possível consultar o card '${ISSUE_ID}' no Plane." >&2
+        exit 1
+      else
+        echo "Aviso: não foi possível consultar '${ISSUE_ID}' no Plane; prosseguindo com --role ${FORCED_ROLE}." >&2
       fi
+    elif [[ -z "${FORCED_ROLE}" ]]; then
+      echo "Erro: planecli não encontrado. Instale planecli ou use --role <agente>." >&2
+      exit 1
+    fi
 
+    # Gates humanos e estados finais (Done/Cancelled/Blocked/labels doc|retro) aplicados inclusive com --role
+    if [[ "${HAVE_PLANE_CARD}" -eq 1 && "${FORCE_GATE}" -eq 0 ]]; then
+      if GATE_MSG="$(python3 "${DEVOS_LIB}" --devos-home "${DEVOS_HOME}" --repo "${REPO_DIR}" check-gate "${STATE}" --labels "${LABELS_CSV}")"; then
+        if [[ -n "${FORCED_ROLE}" ]]; then
+          echo "${ISSUE_ID}: ${GATE_MSG}" >&2
+          echo "Despacho de '${FORCED_ROLE}' bloqueado pelo gate. Para sobrescrever intencionalmente, use: devos run ${ISSUE_ID} --role ${FORCED_ROLE} --force" >&2
+          exit 2
+        else
+          echo "${ISSUE_ID}: ${GATE_MSG}"
+          echo "Se quiser acionar um agente mesmo assim, use: devos run ${ISSUE_ID} --role <agente> --force"
+          exit 0
+        fi
+      fi
+    fi
+
+    if [[ -z "${FORCED_ROLE}" ]]; then
       AGENT_JSON="$(resolve_agent_json "${REPO_DIR}" "by-state" "${STATE}" || true)"
       if [[ -z "${AGENT_JSON}" ]]; then
         echo "Nenhum agente ativo em ${AGENTS_DIR_RESOLVED} tem trigger para o estado '${STATE}'." >&2
@@ -777,10 +849,10 @@ print((data.get("name") or data.get("title") or "task").replace("\n", " ").strip
       fi
     fi
 
-    IFS=$'\t' read -r ROLE WS_MODE HAS_FB FB_CMD FB_MODEL TPL_MAIN TPL_FB TPL_MAIN_PATH TPL_FB_PATH < <(python3 -c '
+    IFS=$'\x1f' read -r ROLE WS_MODE HAS_FB FB_CMD FB_MODEL TPL_MAIN TPL_FB TPL_MAIN_PATH TPL_FB_PATH < <(python3 -c '
 import json, sys
 d = json.load(sys.stdin)
-print("\t".join([
+print("\x1f".join([
     d.get("name", ""),
     d.get("ws_mode", "repo"),
     "1" if d.get("has_fallback") else "0",

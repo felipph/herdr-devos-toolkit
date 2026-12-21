@@ -85,6 +85,28 @@ case "${CMD}" in
     ISSUE_ID="$3"
     WT_DIR="${WORKTREE_ROOT}/${ISSUE_ID}"
     if [[ -d "${WT_DIR}" ]]; then
+      # Remove devos-managed skill symlinks before git worktree remove so clean worktrees don't fail
+      if [[ -f "${WT_DIR}/.agents/skills/.devos-managed.json" ]]; then
+        python3 - "${WT_DIR}/.agents/skills" <<'PY' || true
+import json, pathlib, sys
+d = pathlib.Path(sys.argv[1])
+mf = d / ".devos-managed.json"
+try:
+    names = json.loads(mf.read_text(encoding="utf-8"))
+except Exception:
+    names = []
+for name in names:
+    p = d / str(name)
+    if p.is_symlink():
+        p.unlink()
+mf.unlink(missing_ok=True)
+try:
+    d.rmdir()
+    d.parent.rmdir()
+except OSError:
+    pass
+PY
+      fi
       git -C "${REPO_PATH}" worktree remove "${WT_DIR}"
       echo "Worktree removida: ${WT_DIR}"
     else

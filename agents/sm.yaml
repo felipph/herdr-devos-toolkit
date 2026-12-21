@@ -1,3 +1,4 @@
+# yaml-language-server: $schema=../schemas/agent.schema.json
 name: sm
 description: Scrum Master — orquestra Sprint/Cycle no Plane, cria worktrees e coordena Devs e QA via devos/Herdr
 enabled: true

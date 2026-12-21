@@ -1,3 +1,4 @@
+# yaml-language-server: $schema=../schemas/agent.schema.json
 name: security
 description: Security Reviewer — audita diff, autenticação, OWASP, segredos e dependências em modo read-only
 enabled: true

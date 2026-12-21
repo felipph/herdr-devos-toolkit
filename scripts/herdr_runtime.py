@@ -212,7 +212,9 @@ def _resolve_herdr_target(target: str) -> tuple[str | None, dict[str, Any] | Non
 
 def _sanitize_herdr_agent_name(raw: str) -> str:
     s = re.sub(r"[^a-z0-9_-]+", "-", raw.strip().lower()).strip("-_")
-    if not s or not s[0].isalpha():
+    if not s:
+        return "agent"
+    if not s[0].isalpha():
         s = "a-" + s
     return s[:32]
 

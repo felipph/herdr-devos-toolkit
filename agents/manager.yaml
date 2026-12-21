@@ -1,3 +1,4 @@
+# yaml-language-server: $schema=../schemas/agent.schema.json
 name: manager
 description: Engineering Manager — ponto único de comando para conversar, refinar e distribuir tarefas aos agentes da equipe
 enabled: true

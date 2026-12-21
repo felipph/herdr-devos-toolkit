@@ -1,0 +1,63 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://herdr-dev-os.local/schemas/skills.schema.json",
+  "title": "herdr-dev-os Project Skills Configuration",
+  "description": "Allowlist de skills por projeto e overrides por agente (defaults/skills.yaml ou .devos/skills.yaml).",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "sync_to_repo": {
+      "type": "boolean",
+      "default": true,
+      "description": "Sincroniza symlinks das skills habilitadas em <repo>/.agents/skills/."
+    },
+    "inherit_all_local": {
+      "type": "boolean",
+      "default": true,
+      "description": "Inclui automaticamente toda skill local criada em .devos/skills/<nome>/SKILL.md."
+    },
+    "skills": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 },
+      "default": [],
+      "description": "Allowlist base de skills obrigatórias/habilitadas para todos os agentes."
+    },
+    "optional_skills": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 },
+      "default": [],
+      "description": "Skills opcionais incluídas automaticamente se existirem (sem aviso se ausentes)."
+    },
+    "agents": {
+      "type": "object",
+      "default": {},
+      "description": "Ajustes por agente (nome do agente -> lista ou {only, add, remove}).",
+      "additionalProperties": {
+        "oneOf": [
+          {
+            "type": "array",
+            "items": { "type": "string", "minLength": 1 }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "only": {
+                "type": "array",
+                "items": { "type": "string", "minLength": 1 }
+              },
+              "add": {
+                "type": "array",
+                "items": { "type": "string", "minLength": 1 }
+              },
+              "remove": {
+                "type": "array",
+                "items": { "type": "string", "minLength": 1 }
+              }
+            }
+          }
+        ]
+      }
+    }
+  }
+}

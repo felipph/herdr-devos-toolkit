@@ -27,15 +27,15 @@ Abaixo está o roteiro completo no **Modo Direto** (que o `manager` e o `sm` tam
    ```
    Como o card está em `Brainstorm`, o `devos` sobe automaticamente o **`po`** (`claude-opus-5-5-high`, usuário `PO Agent` no Plane).
 3. **Gate Humano #1:** o PO vai analisar lacunas e postar perguntas numeradas no Plane (com recomendações!).
-   - Se estiver conectado no terminal (`hc attach po-sys-1`), responda direto (ex: *"Aceito recomendações 1–5; pode escrever a Story e mover para Architecture"*).
-   - Ou envie de fora sem nem entrar no terminal:
+   - Se estiver conectado no terminal/pane, responda direto (ex: *"Aceito recomendações 1–5; pode escrever a Story e mover para Architecture"*).
+   - Ou envie de fora usando o comando unificado (funciona no Herdr TUI e no `hc`):
      ```bash
-     hc send po-sys-1 "Aceito as recomendações 1–5. Escreva a User Story completa e mova SYS-1 para Architecture."
-     devos wait po-sys-1 --issue SYS-1
+     devos send po-sys-1 "Aceito as recomendações 1–5. Escreva a User Story completa e mova SYS-1 para Architecture."
+     devos wait po-sys-1 --issue SYS-1 --auto-fallback
      ```
-4. Quando `SYS-1` estiver em `Architecture`, limpe o terminal do PO:
+4. Quando `SYS-1` estiver em `Architecture`, encerre o agente do PO:
    ```bash
-   hc kill po-sys-1 && hc rm po-sys-1
+   devos kill po-sys-1
    ```
 
 ---
@@ -49,12 +49,12 @@ Abaixo está o roteiro completo no **Modo Direto** (que o `manager` e o `sm` tam
    ```
    Agora que `SYS-1` está em `Architecture`, o `devos` acorda automaticamente o **`architect`** (`claude-opus-5-5-high`).
 2. O Arquiteto vai:
-   - Ler a codebase real + memória do projeto (`ai-memory`) + playbook da stack (`java-spring.md` / `angular.md`).
+   - Ler a codebase real + memória do projeto (`ai-memory`) + playbooks ativos do projeto (`.devos/playbooks/`).
    - Escrever o **RFC + Mapa de Classes** nos comentários de `SYS-1`.
    - Criar as **sub-tasks técnicas** (`SYS-2`, `SYS-3`, `SYS-4`...) com arquivos alvo, contratos, testes obrigatórios e `Depende de:`.
-3. **Gate Humano #2:** leia as sub-tasks criadas (`planecli --no-cache wi ls -p "Meu Sistema"`), ajuste prioridades se quiser e encerre o terminal do Arquiteto:
+3. **Gate Humano #2:** leia as sub-tasks criadas (`planecli --no-cache wi ls -p "Meu Sistema"`), ajuste prioridades se quiser e encerre o agente do Arquiteto:
    ```bash
-   hc kill architect-sys-1 && hc rm architect-sys-1
+   devos kill architect-sys-1
    ```
 
 ---
@@ -78,11 +78,11 @@ Abaixo está o roteiro completo no **Modo Direto** (que o `manager` e o `sm` tam
    devos run SYS-3 --role dev-frontend
    ```
    O `devos` cria automaticamente uma **git worktree isolada** para cada card em `../.worktrees/<repo>/<ID>` (branch `feat/<ID>-task`) e inicia cada agente em `grok-4.7-high` com sua própria identidade no Plane.
-4. Acompanhe o progresso sem atrapalhar:
+4. Acompanhe o progresso sem atrapalhar (funciona no Herdr TUI e no `hc`):
    ```bash
-   hc ls --table                             # vê todos os agentes ativos
-   hc read dev-backend-sys-2 --lines 30      # espreita a tela sem anexar
-   devos wait dev-backend-sys-2 --issue SYS-2 --timeout 480
+   devos ps                                  # vê todos os agentes ativos
+   devos read dev-backend-sys-2 --lines 30   # espreita a saída sem anexar
+   devos wait dev-backend-sys-2 --issue SYS-2 --timeout 480 --auto-fallback
    ```
 
 ---
@@ -91,51 +91,42 @@ Abaixo está o roteiro completo no **Modo Direto** (que o `manager` e o `sm` tam
 
 Quando o Dev terminar, ele commita na worktree, posta as evidências de teste no Plane e move o card para **`QA / Review`**.
 
-1. Encerre o terminal do Dev e acione o QA na **mesma worktree**:
+1. Encerre o agente do Dev e acione o QA na **mesma worktree**:
    ```bash
-   hc kill dev-backend-sys-2 && hc rm dev-backend-sys-2
+   devos kill dev-backend-sys-2
    devos run SYS-2
-   devos wait qa-sys-2 --issue SYS-2 --timeout 360
+   devos wait qa-sys-2 --issue SYS-2 --timeout 360 --auto-fallback
    ```
    Como `SYS-2` está em `QA / Review`, o `devos` sobe o **`qa` (`claude-opus-5-5-high`)** — uma família de modelo diferente da que escreveu o código, o que aumenta drasticamente a captura de bugs sutis e desvios de contrato.
 
 2. **Se o QA APROVAR (`Ready to Merge`) — Gate Humano #3:**
    Revise o diff se quiser, faça o merge na `main`, limpe a worktree e marque `Done`:
    ```bash
-   hc kill qa-sys-2 && hc rm qa-sys-2
+   devos kill qa-sys-2
    git merge --no-ff feat/SYS-2-task -m "merge: SYS-2 <resumo>"
    devos-worktree remove . SYS-2
    git branch -d feat/SYS-2-task
    planecli wi update SYS-2 --state "Done"
    ```
+   > **Guarda de segurança:** depois que o card está em `Done` (ou em qualquer gate humano como `Blocked`/`Ready to Merge`), o `devos run` bloqueia despachos acidentais inclusive com `--role` — use `--force` apenas se quiser sobrescrever intencionalmente.
 
 3. **Se o QA REPROVAR (`In Progress`):**
-   - Encerre o QA (`hc kill qa-sys-2 && hc rm qa-sys-2`).
+   - Encerre o QA (`devos kill qa-sys-2`).
    - Se a `main` avançou enquanto o dev trabalhava, atualize a worktree antes de relançar:
      ```bash
      git -C ../.worktrees/meu-sistema/SYS-2 merge --no-edit main
      ```
    - Relance o mesmo especialista (`devos run SYS-2 --role dev-backend`) — ele vai ler o comentário `[QA]` no Plane e corrigir os pontos exatos.
-   - **Escalonamento automático:** se reprovar uma 2ª vez ou travar num bug difícil, acione a versão **`-strong`** (Opus 5.5 High):
+   - **Escalonamento:** se reprovar uma 2ª vez ou travar num bug difícil, acione com modelo mais forte via `DEVOS_MODEL`:
      ```bash
-     hc run --bg --name dev-backend-sys-2 --cwd ../.worktrees/meu-sistema/SYS-2 dev-backend-strong "Corrija os apontamentos do [QA] em SYS-2."
+     DEVOS_MODEL=claude-opus-5-5-high devos run SYS-2 --role dev-backend
      ```
 
 ---
 
 ## Fase 5 — Retrospectiva da Sprint e Aprendizado no `ai-memory`
 
-Ao concluir todas as entregas da Sprint, rode a retrospectiva com o `manager` para transformar o que funcionou (e o que deu atrito) em memória durável para as próximas Sprints:
-
-```bash
-hc run --bg --name retro-sprint-1 --cwd "$(pwd)" manager \
-  "Conduza a Retrospectiva da Sprint 1 (leia os comentários [QA] e [DEV-*] dos cards no Plane).
-   Consolide: O que foi bom, O que foi ruim/fricções e Ações para a Sprint 2.
-   Registre no Plane (card ou documento) e salve no ai-memory em retros/sprint-1.md."
-
-devos wait retro-sprint-1 --timeout 240
-hc kill retro-sprint-1 && hc rm retro-sprint-1
-```
+Ao concluir todas as entregas da Sprint, peça ao `manager` (`devos manager`) para conduzir a retrospectiva lendo os comentários `[QA]` e `[DEV-*]` dos cards concluídos, consolidar *Keep / Problems / Ações*, registrar no Plane e salvar no `ai-memory` em `retros/sprint-1.md`.
 
 ---
 

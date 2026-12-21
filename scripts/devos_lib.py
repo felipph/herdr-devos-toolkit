@@ -140,6 +140,7 @@ class ProjectContext:
     templates_dir: Path
     template_prefix: str
     protocol_dirs: list[Path] = field(default_factory=list)
+    playbooks_dirs: list[Path] = field(default_factory=list)
     config: dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -177,6 +178,7 @@ class ProjectContext:
             "plane_yaml_path": str(self.plane_yaml_path),
             "skills_yaml_path": str(self.skills_yaml_path),
             "local_skills_dir": str(self.local_skills_dir),
+            "playbooks_dir": str(self.playbooks_dirs[0]) if self.playbooks_dirs else "",
             "templates_dir": str(self.templates_dir),
             "template_prefix": self.template_prefix,
             "plane_project": self.plane_project,
@@ -229,6 +231,7 @@ def resolve_project_context(
         templates_dir = devos_dir / "templates"
         template_prefix = f"{project_slug}--"
         protocol_dirs = [devos_dir / "protocols", home / "protocols"]
+        playbooks_dirs = [devos_dir / "playbooks", home / "playbooks"]
     else:
         agents_dir = home / "agents"
         plane_yaml_path = home / "defaults" / "plane.yaml"
@@ -237,6 +240,7 @@ def resolve_project_context(
         templates_dir = home / "templates"
         template_prefix = ""
         protocol_dirs = [home / "protocols"]
+        playbooks_dirs = [home / "playbooks"]
 
     return ProjectContext(
         devos_home=home,
@@ -253,6 +257,7 @@ def resolve_project_context(
         templates_dir=templates_dir,
         template_prefix=template_prefix,
         protocol_dirs=protocol_dirs,
+        playbooks_dirs=playbooks_dirs,
         config=config,
     )
 
@@ -304,7 +309,23 @@ def load_plane_spec(ctx: ProjectContext) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
-def check_plane_gate(ctx: ProjectContext, state_name: str) -> tuple[bool, str]:
+NON_CODE_LABELS = {"retro", "retrospective", "retrospectiva", "doc", "docs", "documentation"}
+TERMINAL_STATE_NAMES = {"done", "completed", "cancelled", "canceled"}
+
+
+def check_plane_gate(
+    ctx: ProjectContext,
+    state_name: str,
+    labels: list[str] | None = None,
+) -> tuple[bool, str]:
+    for lbl in labels or []:
+        clean = str(lbl or "").strip()
+        if clean.lower() in NON_CODE_LABELS:
+            return (
+                True,
+                f"Card possui label '{clean}' (documento/retrospectiva); despacho automático bloqueado.",
+            )
+
     spec = load_plane_spec(ctx)
     target = state_name.strip().lower()
     for st in spec.get("states") or []:
@@ -312,10 +333,23 @@ def check_plane_gate(ctx: ProjectContext, state_name: str) -> tuple[bool, str]:
             continue
         name = str(st.get("name") or "").strip()
         if name.lower() == target:
+            group = str(st.get("group") or "").strip().lower()
+            if group in ("completed", "cancelled"):
+                msg = str(
+                    st.get("gate_message")
+                    or f"Card está em estado final '{name}' (group={group})."
+                ).strip()
+                return True, msg
             if st.get("human_gate"):
-                msg = str(st.get("gate_message") or f"Card está em '{name}' (Gate Humano configurado em .devos/plane.yaml).").strip()
+                msg = str(
+                    st.get("gate_message")
+                    or f"Card está em '{name}' (Gate Humano configurado em .devos/plane.yaml)."
+                ).strip()
                 return True, msg
             return False, ""
+
+    if target in TERMINAL_STATE_NAMES:
+        return True, f"Card está em estado final '{state_name.strip()}'."
     return False, ""
 
 
@@ -533,6 +567,27 @@ def sync_repo_skills(ctx: ProjectContext, target_repo_dir: Path | None = None) -
         synced.append(skill_id)
 
     manifest_file.write_text(json.dumps(sorted(synced), indent=2) + "\n", encoding="utf-8")
+
+    # Exclude devos-managed .agents/skills/ from git status/worktree dirtiness locally via .git/info/exclude
+    try:
+        r_exc = subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "--git-path", "info/exclude"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if r_exc.returncode == 0 and r_exc.stdout.strip():
+            exc_path = Path(r_exc.stdout.strip())
+            if not exc_path.is_absolute():
+                exc_path = (repo / exc_path).resolve()
+            exc_path.parent.mkdir(parents=True, exist_ok=True)
+            existing = exc_path.read_text(encoding="utf-8") if exc_path.is_file() else ""
+            if ".agents/skills/" not in existing.splitlines():
+                sep = "" if (not existing or existing.endswith("\n")) else "\n"
+                exc_path.write_text(existing + sep + ".agents/skills/\n", encoding="utf-8")
+    except Exception:
+        pass
+
     return {"synced": sorted(synced), "missing": missing, "dest": str(dest_dir), "skipped": False}
 
 
@@ -652,6 +707,111 @@ def render_skills_section(skills: list[dict[str, Any]]) -> str:
     for sk in skills:
         desc = f": {sk['description']}" if sk.get("description") else ""
         lines.append(f"- **`{sk['id']}`** ({sk['source']}) — `{sk['skill_file']}`{desc}")
+    return "\n".join(lines).strip()
+
+
+def _parse_markdown_title(md_path: Path) -> str:
+    try:
+        for line in md_path.read_text(encoding="utf-8").splitlines():
+            stripped = line.strip()
+            if stripped.startswith("# "):
+                return stripped[2:].strip()
+    except Exception:
+        pass
+    return md_path.stem
+
+
+def _discover_local_playbook_names(playbooks_dir: Path) -> list[str]:
+    if not playbooks_dir.is_dir():
+        return []
+    found: list[str] = []
+    for entry in sorted(playbooks_dir.glob("*.md")):
+        if not entry.name.startswith("."):
+            found.append(entry.stem)
+    return found
+
+
+def resolve_playbook_entry(ctx: ProjectContext, raw_name: str) -> dict[str, Any] | None:
+    key = raw_name.strip()
+    if not key:
+        return None
+    filename = key if key.endswith(".md") else f"{key}.md"
+    stem = Path(filename).stem
+
+    candidates: list[tuple[str, Path]] = []
+    if "/" in key:
+        p = Path(key).expanduser()
+        if not p.is_absolute() and ctx.repo_root:
+            p = (ctx.repo_root / p).resolve()
+        candidates.append(("path", p))
+    else:
+        for idx, d in enumerate(ctx.playbooks_dirs):
+            src = "project" if (idx == 0 and ctx.has_devos_dir) else "toolkit"
+            candidates.append((src, d / filename))
+
+    for source, path in candidates:
+        if path.is_file():
+            return {
+                "id": stem,
+                "title": _parse_markdown_title(path),
+                "path": str(path.resolve()),
+                "source": source,
+            }
+    return None
+
+
+def resolve_project_playbooks(
+    ctx: ProjectContext,
+    agent_cfg: dict[str, Any] | None = None,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    pb_cfg = ctx.config.get("playbooks") if isinstance(ctx.config.get("playbooks"), dict) else {}
+    inherit_local = bool(pb_cfg.get("inherit_all_local", True))
+
+    names: list[str] = []
+    if inherit_local and ctx.has_devos_dir and ctx.devos_dir:
+        names.extend(_discover_local_playbook_names(ctx.devos_dir / "playbooks"))
+
+    for item in pb_cfg.get("enabled") or []:
+        s = str(item).strip()
+        if s and s not in names:
+            names.append(s)
+
+    if agent_cfg and "playbooks" in agent_cfg:
+        ag_pb = agent_cfg.get("playbooks")
+        if isinstance(ag_pb, list):
+            for item in ag_pb:
+                s = str(item).strip()
+                if s and s not in names:
+                    names.append(s)
+        elif isinstance(ag_pb, dict):
+            names = _apply_skill_modifiers(names, ag_pb)
+
+    resolved: list[dict[str, Any]] = []
+    missing: list[str] = []
+    seen: set[str] = set()
+    for raw in names:
+        entry = resolve_playbook_entry(ctx, raw)
+        if entry:
+            if entry["id"] not in seen:
+                seen.add(entry["id"])
+                resolved.append(entry)
+        else:
+            missing.append(raw)
+    return resolved, missing
+
+
+def render_playbooks_section(playbooks: list[dict[str, Any]]) -> str:
+    if not playbooks:
+        return ""
+    lines = [
+        "## Playbooks de Stack e Arquitetura (Projeto)",
+        "",
+        "Leia e aplique os playbooks configurados para este projeto antes de desenhar, implementar ou revisar código:",
+        "",
+    ]
+    for pb in playbooks:
+        title = f" — {pb['title']}" if pb.get("title") and pb["title"] != pb["id"] else ""
+        lines.append(f"- **`{pb['id']}`** ({pb['source']}) — `{pb['path']}`{title}")
     return "\n".join(lines).strip()
 
 
@@ -908,12 +1068,20 @@ def compile_templates(ctx: ProjectContext, verbose: bool = True) -> dict[str, An
                 print(f"  [aviso] skill '{ms}' configurada não encontrada", file=sys.stderr)
         skills_section = render_skills_section(resolved_skills)
 
+        resolved_playbooks, missing_playbooks = resolve_project_playbooks(ctx, cfg)
+        for mp in missing_playbooks:
+            if verbose:
+                print(f"  [aviso] playbook '{mp}' configurado não encontrado", file=sys.stderr)
+        playbooks_section = render_playbooks_section(resolved_playbooks)
+
         prompt = str(cfg.get("prompt") or "")
+        playbooks_dir_str = str(ctx.playbooks_dirs[0]) if ctx.playbooks_dirs else str(ctx.devos_home / "playbooks")
         replacements = {
             "{{DEVOS_HOME}}": str(ctx.devos_home),
             "{{REPO_ROOT}}": str(ctx.repo_root or ctx.devos_home),
             "{{DEVOS_DIR}}": str(ctx.devos_dir or ctx.devos_home),
             "{{AGENTS_DIR}}": str(ctx.agents_dir),
+            "{{PLAYBOOKS_DIR}}": playbooks_dir_str,
             "{{PLANE_PROJECT}}": ctx.plane_project or "<PROJECT>",
         }
         for k, v in replacements.items():
@@ -921,6 +1089,8 @@ def compile_templates(ctx: ProjectContext, verbose: bool = True) -> dict[str, An
         prompt = prompt.strip()
 
         body_parts = [prompt]
+        if playbooks_section:
+            body_parts.append(playbooks_section)
         if skills_section:
             body_parts.append(skills_section)
         if proto_sections:
@@ -1329,7 +1499,11 @@ def build_plane_spec_from_live(
 
 def _dump_plane_yaml(spec: dict[str, Any], header_comment: str) -> str:
     body = yaml.safe_dump(spec, sort_keys=False, allow_unicode=True, default_flow_style=False)
-    return header_comment.rstrip() + "\n" + body
+    schema_line = "# yaml-language-server: $schema=./schemas/plane.schema.json"
+    hdr = header_comment.rstrip()
+    if "$schema=" not in hdr:
+        hdr = f"{schema_line}\n{hdr}" if hdr else schema_line
+    return hdr + "\n" + body
 
 
 def _warn_unmatched_agent_triggers(ctx: ProjectContext, quiet: bool = False) -> None:
@@ -1363,6 +1537,7 @@ def init_or_migrate_project(
     test_cmd: str | None = None,
     lint_cmd: str | None = None,
     build_cmd: str | None = None,
+    playbooks: list[str] | None = None,
     force_overwrite: bool = False,
     use_default_plane: bool = False,
     container: str = "plane-api-1",
@@ -1439,7 +1614,33 @@ def init_or_migrate_project(
     # Create .devos/ structure
     (devos_dir / "agents").mkdir(parents=True, exist_ok=True)
     (devos_dir / "skills").mkdir(parents=True, exist_ok=True)
+    (devos_dir / "playbooks").mkdir(parents=True, exist_ok=True)
+    (devos_dir / "schemas").mkdir(parents=True, exist_ok=True)
     (devos_dir / "templates").mkdir(parents=True, exist_ok=True)
+
+    # Sync JSON Schemas from toolkit into .devos/schemas/ for IDE validation & autocomplete
+    src_schemas_dir = devos_home / "schemas"
+    if src_schemas_dir.is_dir():
+        for src_schema in sorted(src_schemas_dir.glob("*.schema.json")):
+            shutil.copy2(src_schema, devos_dir / "schemas" / src_schema.name)
+
+    # Copy requested playbooks from toolkit into .devos/playbooks/
+    copied_playbooks: list[str] = []
+    for pb_name in playbooks or []:
+        clean_pb = str(pb_name).strip()
+        if not clean_pb:
+            continue
+        pb_file = clean_pb if clean_pb.endswith(".md") else f"{clean_pb}.md"
+        src_pb = devos_home / "playbooks" / pb_file
+        dst_pb = devos_dir / "playbooks" / pb_file
+        if src_pb.is_file():
+            if force_overwrite or not dst_pb.is_file():
+                shutil.copy2(src_pb, dst_pb)
+                copied_playbooks.append(src_pb.stem)
+        elif not quiet:
+            print(f"  [aviso] Playbook '{clean_pb}' não encontrado em {devos_home / 'playbooks'}", file=sys.stderr)
+    if copied_playbooks and not quiet:
+        print(f"==> Copiados playbooks para .devos/playbooks/: {', '.join(copied_playbooks)}")
 
     gitignore = devos_dir / ".gitignore"
     if not gitignore.is_file() or force_overwrite:
@@ -1487,6 +1688,7 @@ def init_or_migrate_project(
                     print(f"    Estados importados: {st_names}")
         elif src_plane.is_file():
             content = src_plane.read_text(encoding="utf-8")
+            content = content.replace("$schema=../schemas/", "$schema=./schemas/")
             content = re.sub(r'^project:\s*""', f'project: "{resolved_project}"', content, count=1, flags=re.M)
             dst_plane.write_text(content, encoding="utf-8")
             if not quiet:
@@ -1506,7 +1708,8 @@ def init_or_migrate_project(
     dst_skills = devos_dir / "skills.yaml"
     src_skills = devos_home / "defaults" / "skills.yaml"
     if (not dst_skills.is_file() or force_overwrite) and src_skills.is_file():
-        shutil.copy2(src_skills, dst_skills)
+        sk_content = src_skills.read_text(encoding="utf-8").replace("$schema=../schemas/", "$schema=./schemas/")
+        dst_skills.write_text(sk_content, encoding="utf-8")
         if not quiet:
             print("==> Criado .devos/skills.yaml a partir do padrão do toolkit")
 
@@ -2182,6 +2385,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
             test_cmd=args.test_cmd,
             lint_cmd=args.lint_cmd,
             build_cmd=args.build_cmd,
+            playbooks=args.playbooks,
             force_overwrite=args.force,
             use_default_plane=args.use_default_plane,
             container=args.container,
@@ -2303,11 +2507,227 @@ def _cmd_agents_json(args: argparse.Namespace) -> int:
 
 def _cmd_check_gate(args: argparse.Namespace) -> int:
     ctx = resolve_project_context(args.devos_home, args.repo, force_global=args.global_mode)
-    is_gate, msg = check_plane_gate(ctx, args.state)
+    labels = [x.strip() for x in (args.labels or "").split(",") if x.strip()]
+    is_gate, msg = check_plane_gate(ctx, args.state, labels=labels)
     if is_gate:
         print(msg)
         return 0
     return 1
+
+
+def _cmd_playbooks_ls(args: argparse.Namespace) -> int:
+    ctx = resolve_project_context(args.devos_home, args.repo, force_global=args.global_mode)
+    scope = f"PROJETO '{ctx.project_slug}'" if ctx.has_devos_dir else "GLOBAL"
+    active, missing = resolve_project_playbooks(ctx)
+    catalog_dir = ctx.devos_home / "playbooks"
+    catalog = _discover_local_playbook_names(catalog_dir)
+
+    print(f"Escopo: {scope} | Diretório local: {ctx.playbooks_dirs[0] if ctx.playbooks_dirs else '-'}")
+    print("")
+    print("Playbooks ativos neste projeto:")
+    if active:
+        for pb in active:
+            print(f"  - {pb['id']:<20} ({pb['source']}) — {pb['path']}")
+    else:
+        print("  (nenhum ativo — copie ou crie arquivos .md em .devos/playbooks/ ou configure [playbooks] enabled em .devos/config.toml)")
+    if missing:
+        print(f"  [aviso] Faltando: {', '.join(missing)}")
+    print("")
+    print(f"Catálogo do toolkit ({catalog_dir}):")
+    for name in catalog:
+        print(f"  - {name}")
+    if not catalog:
+        print("  (vazio)")
+    return 0
+
+
+def run_doctor(
+    ctx: ProjectContext,
+    container: str = "plane-api-1",
+    live_checks: bool = True,
+) -> dict[str, Any]:
+    checks: list[dict[str, str]] = []
+
+    def add(name: str, status: str, detail: str) -> None:
+        checks.append({"check": name, "status": status, "detail": detail})
+
+    # 1. Core tools
+    for tool, required in (
+        ("python3", True),
+        ("git", True),
+        ("planecli", False),
+        ("docker", False),
+        ("ai-memory", False),
+    ):
+        found = shutil.which(tool)
+        if found:
+            add(f"tool:{tool}", "ok", found)
+        else:
+            add(f"tool:{tool}", "error" if required else "warn", "não encontrado no PATH")
+
+    has_herdr = bool(shutil.which("herdr"))
+    has_hc = bool(shutil.which("hc"))
+    if has_herdr or has_hc:
+        avail = [t for t, ok in (("herdr", has_herdr), ("hc", has_hc)) if ok]
+        add("tool:herdr-runtime", "ok", ", ".join(avail))
+    else:
+        add("tool:herdr-runtime", "warn", "nem 'herdr' nem 'hc' encontrados no PATH")
+
+    # 2. Project context & structure
+    if ctx.has_devos_dir and ctx.devos_dir:
+        add("project:structure", "ok", f".devos/ detectado em {ctx.repo_root} (slug={ctx.project_slug})")
+        if ctx.repo_root and (ctx.repo_root / ".devos.toml").is_file():
+            add("project:legacy-toml", "warn", ".devos.toml legado ainda presente; rode 'devos init' para consolidar")
+    elif ctx.is_project and ctx.repo_root:
+        add("project:structure", "warn", f"usando .devos.toml legado em {ctx.repo_root}; rode 'devos init' para migrar para .devos/")
+    else:
+        add("project:structure", "ok", "modo GLOBAL (fora de um repositório configurado com .devos/)")
+
+    # 3. Config & commands
+    if ctx.is_project:
+        if ctx.plane_project:
+            add("config:plane-project", "ok", ctx.plane_project)
+        else:
+            add("config:plane-project", "warn", "plane.project não definido em .devos/config.toml")
+        cmds = ctx.config.get("commands") if isinstance(ctx.config.get("commands"), dict) else {}
+        filled = [k for k in ("test", "lint", "build") if str(cmds.get(k) or "").strip()]
+        if filled:
+            add("config:commands", "ok", ", ".join(filled))
+        else:
+            add("config:commands", "warn", "commands.test/lint/build vazios em .devos/config.toml")
+
+        ai_mem = ctx.repo_root / ".ai-memory.toml" if ctx.repo_root else None
+        if ai_mem and ai_mem.is_file():
+            add("memory:marker", "ok", str(ai_mem))
+        else:
+            add("memory:marker", "warn", ".ai-memory.toml ausente na raiz (recomendado para worktrees não fragmentarem a memória)")
+
+    # 4. Plane YAML
+    plane_spec = load_plane_spec(ctx)
+    states = [s for s in (plane_spec.get("states") or []) if isinstance(s, dict) and s.get("name")]
+    if states:
+        add("plane:spec", "ok", f"{len(states)} estados em {ctx.plane_yaml_path}")
+    else:
+        add("plane:spec", "error", f"nenhum estado válido em {ctx.plane_yaml_path}")
+
+    state_names_lower = {str(s["name"]).strip().lower() for s in states}
+
+    # 5. Agents, triggers, templates & tokens
+    agents = load_agents(ctx, include_disabled=False)
+    if not agents:
+        add("agents:active", "error", f"nenhum agente ativo encontrado em {ctx.agents_dir}")
+    else:
+        invalid_agents: list[str] = []
+        unmatched_triggers: list[str] = []
+        missing_templates: list[str] = []
+        missing_tokens: list[str] = []
+        tokens_dir = ctx.devos_home / "secrets" / "plane-tokens"
+
+        for ag in agents:
+            if not ag["command"] or ag["ws_mode"] not in ("repo", "worktree"):
+                invalid_agents.append(ag["name"])
+            for trig in ag["triggers"]:
+                if state_names_lower and trig.strip().lower() not in state_names_lower:
+                    unmatched_triggers.append(f"{ag['name']}:{trig}")
+            tpl_file = ctx.templates_dir / f"{ctx.template_name(ag['name'])}.md"
+            if not tpl_file.is_file():
+                missing_templates.append(ag["name"])
+            email = ag["plane_user"]["email"]
+            email_tok = tokens_dir / "by-email" / f"{sanitize_email_key(email)}.token"
+            legacy_tok = tokens_dir / f"{ag['name']}.token"
+            if not (email_tok.is_file() or legacy_tok.is_file()):
+                missing_tokens.append(ag["name"])
+
+        if invalid_agents:
+            add("agents:active", "error", f"agentes inválidos: {', '.join(invalid_agents)}")
+        else:
+            add("agents:active", "ok", f"{len(agents)} agentes ativos em {ctx.agents_dir}")
+
+        if unmatched_triggers:
+            add("agents:triggers", "warn", f"triggers sem estado correspondente em plane.yaml: {', '.join(unmatched_triggers)}")
+        else:
+            add("agents:triggers", "ok", "todos os triggers batem com plane.yaml")
+
+        if missing_templates:
+            add("agents:templates", "warn", f"templates não compilados para: {', '.join(missing_templates)} (rode 'devos agents reload')")
+        else:
+            add("agents:templates", "ok", f"templates compilados em {ctx.templates_dir}")
+
+        if missing_tokens:
+            add("plane:agent-tokens", "warn", f"tokens ausentes para: {', '.join(missing_tokens)} (rode 'devos plane sync-agents')")
+        else:
+            add("plane:agent-tokens", "ok", "todos os agentes ativos possuem token no Plane")
+
+    # 6. Skills & broken symlinks
+    missing_skills: set[str] = set()
+    for ag in agents:
+        _, miss = resolve_agent_skills(ctx, ag["name"], ag["raw"])
+        missing_skills.update(miss)
+    if missing_skills:
+        add("skills:resolved", "warn", f"skills configuradas mas ausentes: {', '.join(sorted(missing_skills))}")
+    else:
+        add("skills:resolved", "ok", f"skills resolvidas via {ctx.skills_yaml_path}")
+
+    if ctx.is_project and ctx.repo_root:
+        repo_skills_dir = ctx.repo_root / ".agents" / "skills"
+        broken = [e.name for e in repo_skills_dir.iterdir() if e.is_symlink() and not e.exists()] if repo_skills_dir.is_dir() else []
+        if broken:
+            add("skills:symlinks", "warn", f"symlinks quebrados em .agents/skills/: {', '.join(broken)} (rode 'devos skills sync')")
+        else:
+            add("skills:symlinks", "ok", "sem symlinks quebrados em .agents/skills/")
+
+    # 7. Playbooks
+    active_pbs, missing_pbs = resolve_project_playbooks(ctx)
+    if missing_pbs:
+        add("playbooks", "warn", f"playbooks ausentes: {', '.join(missing_pbs)}")
+    elif active_pbs:
+        add("playbooks", "ok", ", ".join(p["id"] for p in active_pbs))
+    else:
+        add("playbooks", "ok", "nenhum playbook específico configurado (opcional em .devos/playbooks/)")
+
+    # 8. Optional live checks
+    if live_checks:
+        if shutil.which("docker"):
+            if _docker_plane_running(container):
+                add("live:plane-docker", "ok", f"container '{container}' rodando")
+            else:
+                add("live:plane-docker", "warn", f"container '{container}' não está rodando (ou inacessível)")
+        if shutil.which("planecli"):
+            try:
+                r = subprocess.run(["planecli", "whoami"], capture_output=True, text=True, check=False, timeout=5)
+                if r.returncode == 0:
+                    add("live:planecli", "ok", (r.stdout.strip().splitlines() or ["autenticado"])[0])
+                else:
+                    add("live:planecli", "warn", "planecli não autenticado ou Plane inacessível")
+            except Exception:
+                add("live:planecli", "warn", "timeout ou erro ao consultar planecli")
+
+    summary = {
+        "ok": sum(1 for c in checks if c["status"] == "ok"),
+        "warn": sum(1 for c in checks if c["status"] == "warn"),
+        "error": sum(1 for c in checks if c["status"] == "error"),
+    }
+    return {"context": ctx.to_dict(), "summary": summary, "checks": checks}
+
+
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    ctx = resolve_project_context(args.devos_home, args.repo, force_global=args.global_mode)
+    report = run_doctor(ctx, container=args.container, live_checks=not args.no_live)
+    if args.json_out:
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+    else:
+        scope = f"PROJETO '{ctx.project_slug}' ({ctx.repo_root})" if ctx.has_devos_dir else (
+            f"LEGADO '{ctx.project_slug}' ({ctx.repo_root})" if ctx.is_project else "GLOBAL"
+        )
+        print(f"devos doctor — Escopo: {scope}")
+        print("-" * 78)
+        for item in report["checks"]:
+            tag = {"ok": "  [OK]  ", "warn": " [AVISO]", "error": " [ERRO] "}.get(item["status"], "  [??]  ")
+            print(f"{tag} {item['check']:<24} {item['detail']}")
+        print("-" * 78)
+        s = report["summary"]
+        print(f"Resumo: {s['ok']} ok | {s['warn']} avisos | {s['error']} erros")
+    return 1 if report["summary"]["error"] > 0 else 0
 
 
 def _cmd_plane_show(args: argparse.Namespace) -> int:
@@ -2410,6 +2830,7 @@ def main() -> int:
     p_init.add_argument("--test-cmd", default=None)
     p_init.add_argument("--lint-cmd", default=None)
     p_init.add_argument("--build-cmd", default=None)
+    p_init.add_argument("--playbook", dest="playbooks", action="append", default=[])
     p_init.add_argument("--force", action="store_true")
     p_init.add_argument("--use-default-plane", action="store_true")
     p_init.add_argument("-c", "--container", default=os.environ.get("PLANE_API_CONTAINER", "plane-api-1"))
@@ -2435,7 +2856,17 @@ def main() -> int:
 
     p_gate = sub.add_parser("check-gate")
     p_gate.add_argument("state")
+    p_gate.add_argument("--labels", default="")
     p_gate.set_defaults(func=_cmd_check_gate)
+
+    p_pls = sub.add_parser("playbooks-ls")
+    p_pls.set_defaults(func=_cmd_playbooks_ls)
+
+    p_doc = sub.add_parser("doctor")
+    p_doc.add_argument("-c", "--container", default=os.environ.get("PLANE_API_CONTAINER", "plane-api-1"))
+    p_doc.add_argument("--no-live", action="store_true")
+    p_doc.add_argument("--json", dest="json_out", action="store_true")
+    p_doc.set_defaults(func=_cmd_doctor)
 
     p_pshow = sub.add_parser("plane-show")
     p_pshow.set_defaults(func=_cmd_plane_show)

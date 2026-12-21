@@ -1,0 +1,201 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://herdr-dev-os.local/schemas/agent.schema.json",
+  "title": "herdr-dev-os Agent Definition",
+  "description": "Definição YAML de um agente do herdr-dev-os (agents/*.yaml ou .devos/agents/*.yaml).",
+  "type": "object",
+  "required": ["name", "runner", "workspace", "prompt"],
+  "additionalProperties": false,
+  "definitions": {
+    "stringListOrModifier": {
+      "oneOf": [
+        {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "only": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 },
+              "description": "Substitui a lista base do projeto por apenas estes itens."
+            },
+            "add": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 },
+              "description": "Adiciona itens à lista base do projeto."
+            },
+            "remove": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 },
+              "description": "Remove itens herdados da lista base do projeto."
+            }
+          }
+        }
+      ]
+    }
+  },
+  "properties": {
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[a-z0-9][a-z0-9_-]*$",
+      "description": "Identificador único do agente (ex.: manager, po, architect, dev-backend, qa)."
+    },
+    "description": {
+      "type": "string",
+      "description": "Resumo curto da responsabilidade do agente."
+    },
+    "enabled": {
+      "type": "boolean",
+      "default": true,
+      "description": "Ativa ou desativa a compilação e o roteamento deste agente."
+    },
+    "runner": {
+      "type": "object",
+      "required": ["command"],
+      "additionalProperties": false,
+      "description": "Configuração do CLI de agente, modelo principal, escalonamento e fallback.",
+      "properties": {
+        "command": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Comando base do CLI (ex.: cursor-agent --trust --approve-mcps -f, agy --dangerously-skip-permissions)."
+        },
+        "model": {
+          "type": "string",
+          "description": "Modelo padrão do agente."
+        },
+        "model_flag": {
+          "type": "string",
+          "default": "--model",
+          "description": "Flag usada pelo CLI para receber o modelo (ex.: --model, -m)."
+        },
+        "escalation_model": {
+          "type": "string",
+          "description": "Modelo mais forte opcional que gera automaticamente a variante '<agente>-strong'."
+        },
+        "ready": {
+          "type": "string",
+          "enum": ["auto", "quiet"],
+          "default": "quiet",
+          "description": "Modo de detecção de prontidão do Herdr ('quiet' para CLIs sem OSC 7501; 'auto' para nativos)."
+        },
+        "submit": {
+          "type": "string",
+          "description": "Sequência customizada de envio de prompt no Herdr (opcional)."
+        },
+        "stop": {
+          "type": "string",
+          "description": "Sequência customizada de interrupção no Herdr (opcional)."
+        },
+        "fallback": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Runner/modelo alternativo gerado como '<agente>-fallback' para falta de créditos/cota.",
+          "properties": {
+            "command": {
+              "type": "string",
+              "description": "CLI alternativo (herda runner.command se omitido)."
+            },
+            "model": {
+              "type": "string",
+              "description": "Modelo alternativo de fallback."
+            },
+            "model_flag": {
+              "type": "string",
+              "description": "Flag de modelo do CLI de fallback (padrão --model)."
+            },
+            "ready": {
+              "type": "string",
+              "enum": ["auto", "quiet"],
+              "description": "Modo ready do CLI de fallback (herda runner.ready se omitido)."
+            },
+            "submit": {
+              "type": "string",
+              "description": "Sequência submit do CLI de fallback (opcional)."
+            },
+            "stop": {
+              "type": "string",
+              "description": "Sequência stop do CLI de fallback (opcional)."
+            }
+          }
+        }
+      }
+    },
+    "workspace": {
+      "type": "object",
+      "required": ["mode"],
+      "additionalProperties": false,
+      "description": "Onde o agente executa: raiz do repositório ('repo') ou worktree isolada por issue ('worktree').",
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": ["repo", "worktree"],
+          "description": "'repo' para coordenação/leitura ou 'worktree' para isolamento obrigatório de código."
+        }
+      }
+    },
+    "plane": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Identidade do agente no Plane e estados que acionam o agente via 'devos run'.",
+      "properties": {
+        "user": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "email": {
+              "type": "string",
+              "format": "email",
+              "description": "Email do usuário do agente no Plane (usado como chave idempotente)."
+            },
+            "display_name": {
+              "type": "string",
+              "description": "Nome exibido nos comentários e atribuições do Plane."
+            },
+            "first_name": {
+              "type": "string"
+            },
+            "last_name": {
+              "type": "string"
+            },
+            "role": {
+              "type": "integer",
+              "enum": [5, 10, 15, 20],
+              "default": 15,
+              "description": "Permissão no Plane (20 = Admin, 15 = Member, 10 = Viewer, 5 = Guest)."
+            }
+          }
+        },
+        "triggers": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "default": [],
+          "description": "Estados do Plane que roteiam automaticamente para este agente no 'devos run'."
+        }
+      }
+    },
+    "protocols": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 },
+      "default": [],
+      "description": "Arquivos de protocolo (em .devos/protocols/ ou protocols/) embutidos no template."
+    },
+    "skills": {
+      "$ref": "#/definitions/stringListOrModifier",
+      "description": "Overrides opcionais de skills específicas para este agente."
+    },
+    "playbooks": {
+      "$ref": "#/definitions/stringListOrModifier",
+      "description": "Overrides opcionais de playbooks específicos para este agente."
+    },
+    "prompt": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Instruções de sistema do papel (suporta placeholders {{DEVOS_HOME}}, {{REPO_ROOT}}, {{DEVOS_DIR}}, {{AGENTS_DIR}}, {{PLAYBOOKS_DIR}}, {{PLANE_PROJECT}})."
+    }
+  }
+}

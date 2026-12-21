@@ -21,6 +21,7 @@ SYNC_PLANE=0
 USE_DEFAULT_PLANE=0
 AUTO_YES=0
 FORCE=0
+PLAYBOOKS=()
 REPO_DIR="$(pwd)"
 
 while [[ $# -gt 0 ]]; do
@@ -31,6 +32,7 @@ while [[ $# -gt 0 ]]; do
     --test-cmd) TEST_CMD="$2"; HAS_TEST_CMD=1; shift 2 ;;
     --lint-cmd) LINT_CMD="$2"; HAS_LINT_CMD=1; shift 2 ;;
     --build-cmd) BUILD_CMD="$2"; HAS_BUILD_CMD=1; shift 2 ;;
+    --playbook) PLAYBOOKS+=("$2"); shift 2 ;;
     --setup-plane-states|--sync-plane) SYNC_PLANE=1; shift ;;
     --use-default-plane) USE_DEFAULT_PLANE=1; shift ;;
     -y|--yes) AUTO_YES=1; shift ;;
@@ -45,6 +47,7 @@ Inicializa ou migra o projeto atual para a estrutura .devos/:
   - .devos/plane.yaml     Se o projeto já existir no Plane, importa o fluxo atual como está;
                           caso contrário, usa o padrão do toolkit
   - .devos/skills.yaml    Skills habilitadas para os agentes do projeto (e pasta .devos/skills/)
+  - .devos/playbooks/     Playbooks de stack/arquitetura exclusivos deste projeto
   - .agents/skills/       Symlinks sincronizados para descoberta nativa pelos CLIs
 
 Opções:
@@ -54,6 +57,7 @@ Opções:
   --test-cmd <CMD>         Comando de testes do projeto
   --lint-cmd <CMD>         Comando de lint/typecheck do projeto
   --build-cmd <CMD>        Comando de build do projeto
+  --playbook <NOME>        Copia playbook do catálogo do toolkit para .devos/playbooks/ (repetível)
   --use-default-plane      Ignora o estado atual do Plane e gera .devos/plane.yaml a partir do padrão do toolkit
   --setup-plane-states     (ou --sync-plane) Executa 'devos plane apply' ao final (com diff e confirmação explícita)
   -y, --yes                Confirma automaticamente o apply quando combinado com --sync-plane
@@ -80,6 +84,9 @@ INIT_ARGS=(
 [[ "${HAS_TEST_CMD}" -eq 1 ]] && INIT_ARGS+=(--test-cmd "${TEST_CMD}")
 [[ "${HAS_LINT_CMD}" -eq 1 ]] && INIT_ARGS+=(--lint-cmd "${LINT_CMD}")
 [[ "${HAS_BUILD_CMD}" -eq 1 ]] && INIT_ARGS+=(--build-cmd "${BUILD_CMD}")
+for pb in "${PLAYBOOKS[@]}"; do
+  INIT_ARGS+=(--playbook "${pb}")
+done
 [[ "${USE_DEFAULT_PLANE}" -eq 1 ]] && INIT_ARGS+=(--use-default-plane)
 [[ "${FORCE}" -eq 1 ]] && INIT_ARGS+=(--force)
 

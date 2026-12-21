@@ -1,3 +1,4 @@
+# yaml-language-server: $schema=../schemas/skills.schema.json
 # Skills disponíveis para os agentes neste projeto (copiado para .devos/skills.yaml no devos-init)
 # Ordem de resolução: .devos/skills/<nome> -> <DEVOS_HOME>/skills/<nome> -> ~/.agents/skills/<nome>
 

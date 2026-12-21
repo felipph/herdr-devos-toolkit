@@ -21,11 +21,11 @@ cd /home/felipph/Projects/herdr-dev-os
 ./scripts/install.sh
 ```
 
-Confira se os agentes, modelos e binários subiram corretamente:
+Confira se os agentes globais, runtime e ferramentas estão saudáveis:
 
 ```bash
-devos agents ls
-hc templates
+devos doctor --global
+devos agents ls --global
 ```
 
 ---
@@ -82,32 +82,37 @@ devos memory status
 
 ---
 
-## 5. Conectar um Novo Projeto (Repositório Alvo)
+## 5. Conectar um Novo Projeto (Repositório Alvo em `.devos/`)
 
-Sempre que começar um projeto novo (ex: `meu-sistema`):
+Sempre que começar ou conectar um projeto (ex: `meu-sistema`):
 
 ```bash
-# 1. Crie o projeto no Plane
+# 1. (Se o projeto ainda não existir no Plane) Crie o projeto
 planecli project create "Meu Sistema" -i "SYS" -d "Descrição curta do projeto"
 
-# 2. Provisione/sincronize os 10 usuários dos agentes + Cycles + Story Points Fibonacci
-devos plane sync-agents
-
-# 3. Dentro do repositório git do projeto, inicialize o devos
+# 2. Dentro do repositório git do projeto, inicialize a estrutura .devos/
+#    - Se o projeto já existir no Plane, o init importa o fluxo atual em .devos/plane.yaml
+#    - Se já existir .devos.toml legado, ele é migrado automaticamente para .devos/config.toml
+#    - Use --playbook (repetível) para copiar playbooks do catálogo para .devos/playbooks/
 cd /caminho/do/meu-sistema
-devos-init -p "Meu Sistema" \
+devos init -p "Meu Sistema" \
   --base-branch main \
   --test-cmd "npm test" \
-  --setup-plane-states
+  --lint-cmd "npm run lint" \
+  --build-cmd "npm run build" \
+  --sync-plane
 
-# 4. Fixe a coordenada do projeto no ai-memory (essencial para worktrees!)
-printf 'project = "meu-sistema"\n' > .ai-memory.toml
+# 3. Provisione/sincronize os usuários dos agentes de .devos/agents/ neste projeto no Plane
+devos plane sync-agents
 
-# 5. Commite a configuração na main
-git add .devos.toml .ai-memory.toml
-git commit -m "chore: configure herdr-dev-os and ai-memory"
+# 4. Valide toda a configuração do projeto (agentes, triggers, tokens, skills, .ai-memory.toml)
+devos doctor
+
+# 5. Commite a configuração na main (note que .devos/templates/ já é gitignored)
+git add .devos .ai-memory.toml
+git commit -m "chore: configure herdr-dev-os (.devos/) and ai-memory"
 ```
 
-> **Pronto!** O projeto já tem as 9 colunas Scrum, Cycles habilitadas, pontos Fibonacci, os 10 agentes com usuários próprios no Plane e memória compartilhada entre todas as worktrees.
+> **Pronto!** O projeto agora possui sua configuração isolada em `.devos/` (`config.toml`, `agents/`, `plane.yaml`, `skills.yaml`, `playbooks/`), `.ai-memory.toml` criado automaticamente para evitar fragmentação entre worktrees e agentes provisionados com usuários próprios no Plane.
 
 **Próximo passo:** [Tutorial 02 — Operando uma Sprint Completa](02-operando-uma-sprint.md).

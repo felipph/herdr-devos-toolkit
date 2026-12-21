@@ -10,6 +10,8 @@ Se quiser reproduzir exatamente o fluxo completo de múltiplas Sprints:
 1. **[01 — Primeiros Passos](docs/01-primeiros-passos.md):** instalação, Plane, `planecli`, `ai-memory` e como conectar qualquer repositório.
 2. **[02 — Operando uma Sprint Completa](docs/02-operando-uma-sprint.md):** do Brainstorm ao Done (PO → Architect → Cycle + Devs em paralelo → QA Opus 5.5 → Merge → Retrospectiva).
 3. **[03 — Modelos, Agentes, Playbooks e Dicas de Campo](docs/03-modelos-agentes-e-troubleshoot.md):** roteamento de modelos (Opus 5.5 vs Grok 4.7), escalonamento `-strong`, novos agentes e troubleshooting real.
+4. **[ROADMAP](ROADMAP.md):** visão de produto, entregas concluídas e próximas fases planejadas.
+5. **[CHANGELOG](CHANGELOG.md):** histórico de versões e entregas do projeto.
 
 ---
 
@@ -31,6 +33,7 @@ herdr-dev-os/
 ├── defaults/               # Padrões copiados para .devos/ de novos projetos (devos-init)
 │   ├── plane.yaml          # Estrutura padrão do Plane (estados, labels, módulos, estimativas, campos)
 │   └── skills.yaml         # Allowlist padrão de skills por projeto
+├── schemas/                # JSON Schemas oficiais para validação/autocomplete na IDE (agent, plane, skills)
 ├── protocols/              # Regras compartilhadas injetadas nos agentes (sobrescrevíveis em .devos/protocols/)
 │   ├── plane-protocol.md   # Renderiza dinamicamente a estrutura de .devos/plane.yaml
 │   ├── git-worktree.md     # Convenção de branches e worktrees
@@ -236,6 +239,8 @@ seu-projeto/
 │   ├── plane.yaml      # Estados, gates humanos, labels, módulos, estimativas e campos do Plane deste projeto
 │   ├── skills.yaml     # Allowlist de skills do projeto (e overrides por agente)
 │   ├── skills/         # Skills locais do projeto (<nome>/SKILL.md)
+│   ├── playbooks/      # Playbooks de stack/arquitetura exclusivos deste projeto (*.md)
+│   ├── schemas/        # JSON Schemas locais para validação/autocomplete na IDE
 │   ├── protocols/      # (opcional) Sobrescritas de protocolos para este projeto
 │   └── templates/      # Templates compilados (<projeto>--<agente>.md, gitignored)
 └── .agents/skills/     # Symlinks gerenciados pelo devos para descoberta nativa pelos CLIs
@@ -284,12 +289,13 @@ devos run AIF-1 --role security --attach
 
 ```bash
 # Projeto e inicialização/migração
-devos init -p "<PROJETO>" [--sync-plane]       # inicializa ou migra .devos.toml -> .devos/
-devos runtime                                  # mostra runtime detectado (herdr TUI ou hc) e contexto do projeto
+devos init -p "<PROJETO>" [--playbook <nome>] [--sync-plane]  # inicializa ou migra .devos.toml -> .devos/
+devos doctor [--no-live] [--json]                             # diagnóstico completo do ambiente e do projeto .devos/
+devos runtime                                                 # mostra runtime detectado (herdr TUI ou hc) e contexto do projeto
 
-# Equipe, skills e roteamento (respeitam .devos/ do projeto atual)
+# Equipe, skills, playbooks e roteamento (respeitam .devos/ do projeto atual)
 devos manager [--fallback] [--runtime herdr|hc]
-devos run <ID> [--role <agente>] [--fallback] [--attach] [--no-pane]
+devos run <ID> [--role <agente>] [--fallback] [--force] [--attach] [--no-pane]
 devos fallback <terminal> [--attach]           # encerra terminal sem créditos e reativa no fallback preservando CWD/worktree
 devos check-credits <terminal> [--json]        # detecta erro de créditos/cota no terminal (exit 42 se sem créditos)
 devos wait <term> [--issue <ID>] [--auto-fallback]
@@ -301,6 +307,7 @@ devos watch                                    # sincroniza panes no Herdr GUI o
 devos agents ls [--global]                     # lista agentes YAML do projeto (ou globais)
 devos agents reload [--global]                 # recompila templates + sincroniza .agents/skills/
 devos skills ls | sync [--global]              # lista ou sincroniza skills configuradas para o projeto
+devos playbooks ls [--global]                  # lista playbooks ativos (.devos/playbooks/) e catálogo do toolkit
 devos board [PROJETO]                          # lista cards do Plane
 
 # Memória persistente (ai-memory)
