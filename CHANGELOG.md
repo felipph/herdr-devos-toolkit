@@ -6,7 +6,7 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e es
 
 ## [Unreleased]
 
-- Próximas entregas planejadas no [ROADMAP.md](ROADMAP.md) (Fase 2: gates de RFC configuráveis, `devos verify`, `devos merge`, isolamento de portas em worktrees).
+- Próximas entregas planejadas no [ROADMAP.md](ROADMAP.md) (Fase 1 / `v0.1.0`: Plane 100% remoto API-first e multi-workspace por projeto, removendo acoplamento ao Docker local).
 
 ---
 
