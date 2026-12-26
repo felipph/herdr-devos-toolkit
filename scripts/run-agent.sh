@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Wrapper executado pelos templates do Herdr (TUI e hc) para:
 # 1. Bloquear execução acidental de agentes worktree na branch principal
-# 2. Injetar a identidade individual do agente no Plane (PLANE_API_KEY, por email ou nome)
+# 2. Injetar a identidade/credenciais individuais do agente no Issue Tracker
 # 3. Resolver o modelo de IA em runtime (DEVOS_MODEL > .devos/config.toml > YAML default)
 
 SOURCE="${BASH_SOURCE[0]}"
@@ -15,7 +15,7 @@ done
 DEVOS_HOME="$(cd -P "$(dirname "$SOURCE")/.." && pwd)"
 
 if [[ $# -lt 2 ]]; then
-  echo "Uso: devos-agent-exec <agent-name> [--default-model <m>] [--model-flag <f>] [--ws-mode <repo|worktree>] [--plane-email <email>] -- <command...>" >&2
+  echo "Uso: devos-agent-exec <agent-name> [--default-model <m>] [--model-flag <f>] [--ws-mode <repo|worktree>] [--tracker-email <email>] -- <command...>" >&2
   exit 1
 fi
 
@@ -25,16 +25,16 @@ shift
 DEFAULT_MODEL=""
 MODEL_FLAG="--model"
 WS_MODE="repo"
-PLANE_EMAIL=""
+TRACKER_EMAIL=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --default-model) DEFAULT_MODEL="$2"; shift 2 ;;
-    --model-flag)    MODEL_FLAG="$2"; shift 2 ;;
-    --ws-mode)       WS_MODE="$2"; shift 2 ;;
-    --plane-email)   PLANE_EMAIL="$2"; shift 2 ;;
-    --)              shift; break ;;
-    *)               break ;;
+    --default-model)  DEFAULT_MODEL="$2"; shift 2 ;;
+    --model-flag)     MODEL_FLAG="$2"; shift 2 ;;
+    --ws-mode)        WS_MODE="$2"; shift 2 ;;
+    --tracker-email)  TRACKER_EMAIL="$2"; shift 2 ;;
+    --)               shift; break ;;
+    *)                break ;;
   esac
 done
 
@@ -48,7 +48,7 @@ if [[ "${WS_MODE}" == "worktree" ]]; then
   fi
 fi
 
-# 2. Identidade própria no Plane (base name sem sufixo -strong ou -fallback)
+# 2. Identidade própria no tracker (base name sem sufixo -strong ou -fallback)
 IS_FALLBACK=0
 BASE_AGENT="${AGENT_NAME}"
 if [[ "${AGENT_NAME}" == *-strong ]]; then
@@ -63,25 +63,8 @@ export DEVOS_BASE_AGENT="${BASE_AGENT}"
 export DEVOS_IS_FALLBACK="${IS_FALLBACK}"
 export DEVOS_AGENT_CLI="${1:+$(basename "$1")}"
 
-if PLANE_ENV_SHELL="$(python3 "${DEVOS_HOME}/scripts/devos_lib.py" --devos-home "${DEVOS_HOME}" --repo "$(pwd)" plane-env --agent "${AGENT_NAME}" --base-agent "${BASE_AGENT}" --plane-email "${PLANE_EMAIL}" --shell 2>/dev/null)"; then
-  eval "${PLANE_ENV_SHELL}"
-else
-  # Fallback resiliente caso devos_lib.py falhe: busca direta em secrets/plane-tokens/
-  TOKENS_DIR="${DEVOS_HOME}/secrets/plane-tokens"
-  TOKEN_FILE=""
-  if [[ -n "${PLANE_EMAIL}" ]]; then
-    EMAIL_KEY="$(printf '%s' "${PLANE_EMAIL}" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9._-]+/_/g; s/^_+|_+$//g')"
-    if [[ -f "${TOKENS_DIR}/by-email/${EMAIL_KEY}.token" ]]; then
-      TOKEN_FILE="${TOKENS_DIR}/by-email/${EMAIL_KEY}.token"
-    fi
-  fi
-  if [[ -z "${TOKEN_FILE}" && -f "${TOKENS_DIR}/${BASE_AGENT}.token" ]]; then
-    TOKEN_FILE="${TOKENS_DIR}/${BASE_AGENT}.token"
-  fi
-  if [[ -n "${TOKEN_FILE}" && -f "${TOKEN_FILE}" ]]; then
-    PLANE_API_KEY="$(tr -d '\r\n' < "${TOKEN_FILE}")"
-    export PLANE_API_KEY
-  fi
+if TRACKER_ENV_SHELL="$(python3 "${DEVOS_HOME}/scripts/devos_lib.py" --devos-home "${DEVOS_HOME}" --repo "$(pwd)" tracker-env --agent "${AGENT_NAME}" --base-agent "${BASE_AGENT}" --email "${TRACKER_EMAIL}" --shell 2>/dev/null)"; then
+  eval "${TRACKER_ENV_SHELL}"
 fi
 
 [[ -n "${PLANE_BASE_URL:-}" ]] && export PLANE_BASE_URL

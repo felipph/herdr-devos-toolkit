@@ -6,7 +6,43 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e es
 
 ## [Unreleased]
 
-- Próximas entregas planejadas no [ROADMAP.md](ROADMAP.md) (Fase 2 / `v0.2.0`: Runtime Herdr Nativo + abstração `TrackerAdapter`/`DocsAdapter` com migração automática sem legado).
+- Próximas entregas planejadas no [ROADMAP.md](ROADMAP.md) (Fase 3 / `v0.3.0`: Gates Determinísticos, `devos verify`, Revisão Multi-Eixo, `devos merge` e isolamento de portas em worktrees).
+
+---
+
+## [0.2.0] - 2026-12-26
+
+Fase 2 concluída: **Runtime Herdr Nativo & Abstração Tracker/Docs**, separando as 3 portas (`Tracker`, `Docs`, `Memory`), migrando o Herdr TUI para o protocolo nativo de agentes e removendo código legado via migração automática.
+
+### Adicionado
+- **Portas desacopladas `TrackerAdapter` e `DocsAdapter`:**
+  - `scripts/tracker_adapter.py`: interface `TrackerAdapter` com resolução de estados por grupo (`triage`, `backlog`, `unstarted`, `started`, `completed`, `cancelled`), cards, board, labels, comentários, ciclos e credenciais, implementada inicialmente pelo `PlaneTrackerAdapter`.
+  - `scripts/docs_adapter.py`: interface `DocsAdapter` para documentação formal (`rfc`, `adr`, `retro`, `spec`, `doc`) com `RepoMarkdownDocsAdapter` (padrão) e `PlanePagesDocsAdapter`.
+  - `defaults/tracker.yaml`, `schemas/tracker.schema.json` e `protocols/tracker-protocol.md` substituindo os equivalentes acoplados ao Plane.
+- **Novos comandos canônicos na CLI (`scripts/devos` e `scripts/devos_lib.py`):**
+  - `devos tracker <show|pull|diff|apply|auth|issue|board>` e `devos docs <ls|publish|read>`.
+  - Subcomandos `tracker-env`, `tracker-issue`, `tracker-board`, `docs-ls`, `docs-publish` e `docs-read` em `scripts/devos_lib.py`.
+  - Flags `--provider`, `--docs-provider`, `--docs-dir`, `--use-default-tracker` e `--sync-tracker` no `devos init` (`scripts/devos-init.sh`).
+- **Contratos `--json` consistentes:**
+  - Suporte a `--json` em `devos ps`, `devos watch`, `devos agents ls`, `devos skills ls`, `devos playbooks ls`, `devos tracker issue`, `devos tracker board`, `devos docs ls` e `devos docs publish`.
+
+### Alterado
+- **Runtime Herdr TUI nativo (`scripts/herdr_runtime.py`):**
+  - Execução primária no **Herdr TUI (`herdr`)** usando `herdr agent start --kind <agy|cursor|...>`, `herdr agent prompt --wait`, `herdr agent wait`, `herdr agent get/read` e estados nativos (`idle`/`working`/`blocked`/`done`), mantendo suporte limpo ao **Herdr GUI (`hc`/`herdr-app`)**.
+- **Desacoplamento total de `planecli` no `scripts/devos`:**
+  - `devos run`, `devos board`, `devos manager` e `devos fallback` operam exclusivamente via `devos_lib.py` (`tracker-env`, `tracker-issue`, `tracker-board`) e `context` (`tracker_project`).
+- **`scripts/run-agent.sh` (`devos-agent-exec`):**
+  - Substituído `--plane-email` por `--tracker-email` e integrada a resolução via `devos_lib.py tracker-env --shell`.
+- **`scripts/install.sh` e migração automática (`v0.1.0` → `v0.2.0`):**
+  - `scripts/tracker_adapter.py` e `scripts/docs_adapter.py` incluídos no `chmod +x`; `upgrade-registered` migra projetos registrados (`.devos/plane.yaml` → `.devos/tracker.yaml`, `[plane]` → `[tracker]` + `[docs]` em `config.toml`, `plane:` → `tracker:` nos agentes YAML).
+- **`scripts/plane-provision-agents.sh`:**
+  - Passa a ler `tracker_project` e `tracker_yaml_path` via `devos_lib.py context` e grava tokens exclusivamente no caminho com escopo de instância (`secrets/plane-tokens/instances/<instance_key>/by-email/`).
+- **Documentação atualizada:** `README.md`, `docs/01-primeiros-passos.md`, `docs/02-operando-uma-sprint.md`, `docs/03-modelos-agentes-e-troubleshoot.md` e `ROADMAP.md` atualizados para a arquitetura de 3 portas e novos comandos da `v0.2.0`.
+
+### Removido (Política Zero Legado)
+- Removidos `defaults/plane.yaml`, `schemas/plane.schema.json` e `protocols/plane-protocol.md` (migrados para `tracker.*`).
+- Removidos subcomandos e aliases legados de `devos plane` (`auth`, `pull`, `diff`, `apply`, `show`, `up`, `down`, `status`, `logs`, `sync-agents`): `devos plane` agora expõe exclusivamente `devos plane sandbox <up|down|status|logs|provision-agents>`.
+- Removidas flags legadas `--setup-plane-states`, `--sync-plane`, `--use-default-plane` de `scripts/devos-init.sh`, `--plane-email` e fallback de tokens sem escopo de `scripts/run-agent.sh`, e gravação em caminhos legados sem escopo de `scripts/plane-provision-agents.sh`.
 
 ---
 

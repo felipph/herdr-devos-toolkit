@@ -138,10 +138,10 @@
         }
       }
     },
-    "plane": {
+    "tracker": {
       "type": "object",
       "additionalProperties": false,
-      "description": "Identidade do agente no Plane e estados que acionam o agente via 'devos run'.",
+      "description": "Identidade do agente no issue tracker e estados que acionam o agente via 'devos run'.",
       "properties": {
         "user": {
           "type": "object",
@@ -150,11 +150,11 @@
             "email": {
               "type": "string",
               "format": "email",
-              "description": "Email do usuário do agente no Plane (usado como chave idempotente)."
+              "description": "Email do usuário do agente no issue tracker (usado como chave idempotente)."
             },
             "display_name": {
               "type": "string",
-              "description": "Nome exibido nos comentários e atribuições do Plane."
+              "description": "Nome exibido nos comentários e atribuições do issue tracker."
             },
             "first_name": {
               "type": "string"
@@ -166,7 +166,7 @@
               "type": "integer",
               "enum": [5, 10, 15, 20],
               "default": 15,
-              "description": "Permissão no Plane (20 = Admin, 15 = Member, 10 = Viewer, 5 = Guest)."
+              "description": "Permissão no issue tracker (20 = Admin, 15 = Member, 10 = Viewer, 5 = Guest)."
             }
           }
         },
@@ -174,7 +174,7 @@
           "type": "array",
           "items": { "type": "string", "minLength": 1 },
           "default": [],
-          "description": "Estados do Plane que roteiam automaticamente para este agente no 'devos run'."
+          "description": "Estados do issue tracker que roteiam automaticamente para este agente no 'devos run'."
         }
       }
     },
@@ -195,7 +195,7 @@
     "prompt": {
       "type": "string",
       "minLength": 1,
-      "description": "Instruções de sistema do papel (suporta placeholders {{DEVOS_HOME}}, {{REPO_ROOT}}, {{DEVOS_DIR}}, {{AGENTS_DIR}}, {{PLAYBOOKS_DIR}}, {{PLANE_PROJECT}})."
+      "description": "Instruções de sistema do papel (suporta placeholders {{DEVOS_HOME}}, {{REPO_ROOT}}, {{DEVOS_DIR}}, {{AGENTS_DIR}}, {{PLAYBOOKS_DIR}}, {{TRACKER_PROJECT}}, {{TRACKER_PROVIDER}})."
     }
   }
 }

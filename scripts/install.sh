@@ -42,6 +42,8 @@ chmod +x \
   "${DEVOS_HOME}/scripts/run-agent.sh" \
   "${DEVOS_HOME}/scripts/plane-provision-agents.sh" \
   "${DEVOS_HOME}/scripts/devos_lib.py" \
+  "${DEVOS_HOME}/scripts/tracker_adapter.py" \
+  "${DEVOS_HOME}/scripts/docs_adapter.py" \
   "${DEVOS_HOME}/scripts/herdr_runtime.py"
 
 ln -sfn "${DEVOS_HOME}/scripts/devos"                     "${LOCAL_BIN_DIR}/devos"
@@ -92,4 +94,5 @@ done
 echo ""
 echo "Instalação concluída!"
 echo "  - Padrão global pronto: rode 'devos agents ls --global'"
-echo "  - Em qualquer projeto:  rode 'devos-init -p \"<PROJETO>\" --sync-plane' para criar/migrar .devos/"
+echo "  - Em qualquer projeto:  rode 'devos init -p \"<PROJETO>\" --sync-tracker' para criar/migrar .devos/"
+echo "  - Credenciais tracker:  rode 'devos tracker auth set --default --token-stdin --check'"

@@ -1,15 +1,21 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
-  "$id": "https://herdr-dev-os.local/schemas/plane.schema.json",
-  "title": "herdr-dev-os Plane Project Structure",
-  "description": "Estrutura declarativa do Plane por projeto (defaults/plane.yaml ou .devos/plane.yaml).",
+  "$id": "https://herdr-dev-os.local/schemas/tracker.schema.json",
+  "title": "herdr-dev-os Tracker Workflow Structure",
+  "description": "Estrutura declarativa do fluxo de trabalho no issue tracker por projeto (defaults/tracker.yaml ou .devos/tracker.yaml).",
   "type": "object",
   "required": ["states"],
   "additionalProperties": false,
   "properties": {
+    "provider": {
+      "type": "string",
+      "enum": ["plane", "github", "jira"],
+      "default": "plane",
+      "description": "Provedor de issue tracker do projeto."
+    },
     "project": {
       "type": "string",
-      "description": "Nome ou identificador do projeto no Plane."
+      "description": "Nome ou identificador do projeto no issue tracker."
     },
     "features": {
       "type": "object",
@@ -44,7 +50,7 @@
     "states": {
       "type": "array",
       "minItems": 1,
-      "description": "Colunas/estados do board no Plane e seus gates humanos.",
+      "description": "Colunas/estados do board no issue tracker e seus gates humanos.",
       "items": {
         "type": "object",
         "required": ["name", "group"],

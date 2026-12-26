@@ -50,9 +50,9 @@ Abaixo está o roteiro completo no **Modo Direto** (que o `manager` e o `sm` tam
    Agora que `SYS-1` está em `Architecture`, o `devos` acorda automaticamente o **`architect`** (`claude-opus-5-5-high`).
 2. O Arquiteto vai:
    - Ler a codebase real + memória do projeto (`ai-memory`) + playbooks ativos do projeto (`.devos/playbooks/`).
-   - Escrever o **RFC + Mapa de Classes** nos comentários de `SYS-1`.
+   - Escrever e publicar o **RFC + Mapa de Classes** nos comentários de `SYS-1` e via `DocsAdapter` (`devos docs publish --title "RFC SYS-1" --kind rfc --issue SYS-1 --file ...`).
    - Criar as **sub-tasks técnicas** (`SYS-2`, `SYS-3`, `SYS-4`...) com arquivos alvo, contratos, testes obrigatórios e `Depende de:`.
-3. **Gate Humano #2:** leia as sub-tasks criadas (`planecli --no-cache wi ls -p "Meu Sistema"`), ajuste prioridades se quiser e encerre o agente do Arquiteto:
+3. **Gate Humano #2:** leia o board e as sub-tasks criadas (`devos board` ou `devos tracker issue SYS-2`), confira os RFCs (`devos docs ls --kind rfc`), ajuste prioridades se quiser e encerre o agente do Arquiteto:
    ```bash
    devos kill architect-sys-1
    ```
@@ -78,9 +78,9 @@ Abaixo está o roteiro completo no **Modo Direto** (que o `manager` e o `sm` tam
    devos run SYS-3 --role dev-frontend
    ```
    O `devos` cria automaticamente uma **git worktree isolada** para cada card em `../.worktrees/<repo>/<ID>` (branch `feat/<ID>-task`) e inicia cada agente em `grok-4.7-high` com sua própria identidade no Plane.
-4. Acompanhe o progresso sem atrapalhar (funciona no Herdr TUI e no `hc`):
+4. Acompanhe o progresso sem atrapalhar (funciona no Herdr TUI nativo e no `hc`):
    ```bash
-   devos ps                                  # vê todos os agentes ativos
+   devos ps                                  # vê todos os agentes ativos (suporta --json)
    devos read dev-backend-sys-2 --lines 30   # espreita a saída sem anexar
    devos wait dev-backend-sys-2 --issue SYS-2 --timeout 480 --auto-fallback
    ```
@@ -124,9 +124,16 @@ Quando o Dev terminar, ele commita na worktree, posta as evidências de teste no
 
 ---
 
-## Fase 5 — Retrospectiva da Sprint e Aprendizado no `ai-memory`
+## Fase 5 — Retrospectiva da Sprint, `devos docs` e `ai-memory`
 
-Ao concluir todas as entregas da Sprint, peça ao `manager` (`devos manager`) para conduzir a retrospectiva lendo os comentários `[QA]` e `[DEV-*]` dos cards concluídos, consolidar *Keep / Problems / Ações*, registrar no Plane e salvar no `ai-memory` em `retros/sprint-1.md`.
+Ao concluir todas as entregas da Sprint, peça ao `manager` (`devos manager`) para conduzir a retrospectiva lendo os comentários `[QA]` e `[DEV-*]` dos cards concluídos, consolidar *Keep / Problems / Ações*, publicar formalmente via `DocsAdapter`:
+
+```bash
+devos docs publish --title "Retrospectiva Sprint 1" --kind retro --file retro-sprint-1.md
+devos docs ls --kind retro
+```
+
+E salvar os aprendizados técnicos no `ai-memory` (em `retros/sprint-1.md`).
 
 ---
 

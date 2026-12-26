@@ -20,6 +20,29 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import devos_lib  # noqa: E402
 
 
+ENV_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
+HERDR_SETTLED_STATUSES = ("idle", "done", "blocked", "error")
+HERDR_WAIT_SLICE_SECONDS = 15.0
+# CLI executable -> `herdr agent start --kind` value
+HERDR_NATIVE_KINDS: dict[str, str] = {
+    "agy": "agy",
+    "cursor-agent": "cursor",
+    "cursor": "cursor",
+    "claude": "claude",
+    "codex": "codex",
+    "gemini": "gemini",
+    "opencode": "opencode",
+    "kiro-cli": "kiro",
+    "kiro": "kiro",
+    "grok": "grok",
+    "pi": "pi",
+    "cline": "cline",
+    "droid": "droid",
+    "amp": "amp",
+    "hermes": "hermes",
+    "kilo": "kilo",
+    "qwen": "qwen",
+}
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]|\x1b\][^\x07]*\x07")
 BUSY_TOKENS = ("ctrl+c to stop", "Thinking", "Running", "Generating", "Waiting", "Retrying in")
 READY_PROMPTS = (
@@ -70,6 +93,21 @@ CREDIT_PATTERNS = [
         "rate_limit",
     ),
 ]
+
+
+def detect_herdr_agent_kind(command: str) -> tuple[str | None, list[str]]:
+    """Map a CLI command to Herdr's native `--kind`; returns (kind, extra_args) or (None, []) for custom CLIs."""
+    try:
+        tokens = shlex.split(command or "")
+    except ValueError:
+        return None, []
+    if not tokens:
+        return None, []
+    kind = HERDR_NATIVE_KINDS.get(Path(tokens[0]).name)
+    if not kind:
+        return None, []
+    # `herdr agent start --kind kiro` already invokes the canonical binary; keep args after it (e.g. `chat`)
+    return kind, tokens[1:]
 
 
 def _herdr_cmd(*args: str) -> list[str]:
@@ -286,22 +324,12 @@ def _wait_shell_ready(pane_id: str, timeout: float = 4.0) -> None:
         time.sleep(0.2)
 
 
-def _wait_agent_boot(pane_id: str, timeout: float = 25.0) -> bool:
-    """Wait until the CLI launched inside pane_id is ready for initial input."""
+def _wait_generic_boot(pane_id: str, timeout: float = 12.0) -> None:
+    """Simple boot wait for CLIs Herdr cannot start natively: screen shows output that stays stable for 2s."""
     deadline = time.time() + timeout
     last_clean = ""
     stable_since: float | None = None
-    saw_non_shell = False
-
     while time.time() < deadline:
-        ag = _run_json(_herdr_cmd("agent", "get", pane_id))
-        if isinstance(ag, dict) and ag.get("result"):
-            status = str((ag["result"].get("agent") or ag["result"]).get("status") or "").lower()
-            if status in ("idle", "done"):
-                return True
-            if status == "blocked":
-                return True
-
         rd = subprocess.run(
             _herdr_cmd("pane", "read", pane_id, "--source", "recent-unwrapped", "--lines", "30"),
             capture_output=True,
@@ -309,38 +337,69 @@ def _wait_agent_boot(pane_id: str, timeout: float = 25.0) -> bool:
             check=False,
         )
         clean = ANSI_RE.sub("", rd.stdout or "").strip()
-        tail = "\n".join(clean.splitlines()[-10:])
-        if any(tok in tail for tok in READY_PROMPTS):
-            time.sleep(0.4)
-            return True
-
-        # Detect non-empty output stabilizing for 2.5s (quiet readiness)
-        if clean and len(clean.splitlines()) >= 2:
-            if "devos-agent-exec" not in clean.splitlines()[-1]:
-                saw_non_shell = True
-        if saw_non_shell and clean:
-            if clean == last_clean:
-                if stable_since is None:
-                    stable_since = time.time()
-                elif (time.time() - stable_since) >= 2.5:
-                    return True
-            else:
-                last_clean = clean
-                stable_since = None
-
+        started = bool(clean) and "devos-agent-exec" not in clean.splitlines()[-1]
+        if started and clean == last_clean:
+            if stable_since is None:
+                stable_since = time.time()
+            elif (time.time() - stable_since) >= 2.0:
+                return
+        else:
+            last_clean = clean
+            stable_since = None
         time.sleep(0.5)
-    return False
 
 
-def _deliver_prompt_herdr(pane_id: str, prompt_text: str, template_path: Path | None = None, task_prompt: str = "") -> None:
-    # Prefer native `herdr agent prompt` when Herdr recognizes the agent in the pane (atomic bracketed paste)
-    ag = _run_json(_herdr_cmd("agent", "get", pane_id))
-    if isinstance(ag, dict) and ag.get("result"):
-        r = subprocess.run(_herdr_cmd("agent", "prompt", pane_id, prompt_text), capture_output=True, text=True, check=False)
-        if r.returncode == 0:
-            return
+def _herdr_agent_target(entry: dict[str, Any] | None, pane_id: str) -> str:
+    """Prefer the native agent name registered by `herdr agent start`, else the pane id."""
+    if entry and entry.get("native_agent") and entry.get("agent_name"):
+        return str(entry["agent_name"])
+    return pane_id
 
-    # Fallback via pane send-text (raw TTY): keep to a single line so newlines don't trigger multiple submits
+
+def _agent_status(data: Any) -> str:
+    """Extract the lifecycle status from a `herdr agent get|wait` JSON payload."""
+    if not isinstance(data, dict):
+        return ""
+    res = data.get("result") or {}
+    if not isinstance(res, dict):
+        return ""
+    ag = res.get("agent") if isinstance(res.get("agent"), dict) else res
+    return str(ag.get("agent_status") or ag.get("status") or "").lower()
+
+
+def _herdr_read_recent(pane_id: str, agent_target: str = "", lines: int = 45) -> tuple[int, str, str]:
+    """Read recent output: native `agent read` first, falling back to `pane read`. Returns (rc, stdout, stderr)."""
+    last: subprocess.CompletedProcess[str] | None = None
+    candidates = []
+    if agent_target:
+        candidates.append(_herdr_cmd("agent", "read", agent_target, "--source", "recent-unwrapped", "--lines", str(lines)))
+    candidates.append(_herdr_cmd("pane", "read", pane_id, "--source", "recent-unwrapped", "--lines", str(lines)))
+    for cmd in candidates:
+        last = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if last.returncode == 0:
+            break
+    assert last is not None
+    return last.returncode, last.stdout or "", last.stderr or ""
+
+
+def _deliver_prompt_herdr(
+    pane_id: str,
+    prompt_text: str,
+    template_path: Path | None = None,
+    task_prompt: str = "",
+    agent_target: str = "",
+) -> None:
+    # Native `herdr agent prompt` (atomic bracketed paste) handles large prompts too
+    r = subprocess.run(
+        _herdr_cmd("agent", "prompt", agent_target or pane_id, prompt_text),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if r.returncode == 0:
+        return
+
+    # Fallback via pane send-text (raw TTY): a single line so newlines don't trigger multiple submits
     text_to_send = prompt_text
     if template_path and template_path.is_file() and task_prompt and ("\n" in prompt_text or len(prompt_text) > 1200):
         text_to_send = (
@@ -352,6 +411,68 @@ def _deliver_prompt_herdr(pane_id: str, prompt_text: str, template_path: Path | 
     subprocess.run(_herdr_cmd("pane", "send-text", pane_id, text_to_send), capture_output=True, text=True, check=False)
     time.sleep(0.2)
     subprocess.run(_herdr_cmd("pane", "send-keys", pane_id, "enter"), capture_output=True, text=True, check=False)
+
+
+def _project_context(repo_dir: str) -> Any:
+    devos_home = Path(os.environ.get("DEVOS_HOME") or Path(__file__).resolve().parent.parent)
+    return devos_lib.resolve_project_context(devos_home, repo_dir or os.getcwd())
+
+
+def _load_tracker_adapter() -> Any | None:
+    try:
+        import tracker_adapter  # type: ignore[import-not-found]  # noqa: PLC0415
+    except ImportError:
+        return None
+    return tracker_adapter
+
+
+def _resolve_tracker_env(ctx: Any, agent_name: str, role: str, email: str) -> dict[str, str]:
+    """Tracker env vars (PLANE_*, ...) resolved via TrackerAdapter / devos_lib.resolve_tracker_env."""
+    raw: dict[str, Any] = {}
+    adapter_mod = _load_tracker_adapter()
+    if adapter_mod is not None:
+        try:
+            raw = dict(
+                adapter_mod.get_tracker_adapter(ctx).resolve_env(
+                    agent_name=agent_name, base_agent=role, email=email
+                )
+                or {}
+            )
+        except Exception as exc:  # noqa: BLE001
+            print(f"Aviso: tracker_adapter.resolve_env falhou ({exc}).", file=sys.stderr)
+            raw = {}
+    if not raw and hasattr(devos_lib, "resolve_tracker_env"):
+        try:
+            raw = dict(devos_lib.resolve_tracker_env(ctx, agent_name=agent_name, base_agent=role, email=email) or {})
+        except Exception:  # noqa: BLE001
+            raw = {}
+    env_map = raw.get("env") if isinstance(raw.get("env"), dict) else raw
+    return {k: str(v) for k, v in env_map.items() if ENV_KEY_RE.match(str(k)) and str(v).strip()}
+
+
+def _resolve_agent_model(ctx: Any, agent_name: str, base_agent: str, is_fallback: bool, default_model: str) -> str:
+    """DEVOS_MODEL > .devos/config.toml ([models]/[fallback_models]) > template default."""
+    env_model = os.environ.get("DEVOS_MODEL", "").strip()
+    if env_model:
+        return env_model
+    cfg = getattr(ctx, "config", None) or {}
+    models = cfg.get("models") or {}
+    fb_models = cfg.get("fallback_models") or {}
+    if is_fallback:
+        val = fb_models.get(agent_name) or fb_models.get(base_agent) or models.get(agent_name) or ""
+    else:
+        val = models.get(agent_name) or models.get(base_agent) or ""
+    return str(val).strip() or default_model.strip()
+
+
+def _guard_worktree_branch(cwd: str, agent_name: str) -> None:
+    """Deterministic guardrail (mirrors devos-agent-exec): worktree agents never run on main/master."""
+    r = subprocess.run(["git", "-C", cwd, "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True, text=True, check=False)
+    branch = (r.stdout or "").strip() if r.returncode == 0 else ""
+    if branch in ("main", "master"):
+        print(f"ERRO [herdr_runtime]: agente '{agent_name}' (workspace=worktree) bloqueado na branch '{branch}'.", file=sys.stderr)
+        print("Use 'devos run <ID>' ou 'devos-worktree create' para isolar o trabalho.", file=sys.stderr)
+        sys.exit(12)
 
 
 def herdr_start_agent(
@@ -388,19 +509,53 @@ def herdr_start_agent(
             subprocess.run(_herdr_cmd("agent", "focus", existing_pid), capture_output=True, check=False)
         return {"reused": True, "pane_id": existing_pid, "term_name": term_name}
 
+    # Agent identity (same naming convention as devos-agent-exec)
+    fallback_flag = is_fallback or bool(meta.get("is_fallback"))
+    if fallback_flag:
+        agent_name = f"{role}-fallback"
+    elif meta.get("is_strong"):
+        agent_name = f"{role}-strong"
+    else:
+        agent_name = role
+
+    # Native boot bypasses devos-agent-exec, so enforce its guarantees here
+    ws_mode = str(meta.get("ws_mode") or "repo")
+    if ws_mode == "worktree":
+        _guard_worktree_branch(cwd, agent_name)
+
+    ctx = _project_context(repo_dir or cwd)
+    resolved_model = _resolve_agent_model(ctx, agent_name, role, fallback_flag, str(meta.get("model") or ""))
+    model_flag = str(meta.get("model_flag") or "--model").strip() or "--model"
+    tracker_email = str(meta.get("tracker_email") or meta.get("plane_email") or "")
+    tracker_env = _resolve_tracker_env(ctx, agent_name, role, tracker_email)
+
+    kind, extra_args = detect_herdr_agent_kind(str(meta.get("command") or ""))
+    resolved_args = list(extra_args)
+    if kind and resolved_model and model_flag not in resolved_args:
+        resolved_args += [model_flag, resolved_model]
+
     ws_id = _pick_herdr_workspace(repo_dir)
     parent_pane = os.environ.get("HERDR_PANE_ID", "").strip()
-    env_args = [
-        "--env", f"DEVOS_ROLE={role}",
-        "--env", f"DEVOS_FALLBACK={'1' if is_fallback else '0'}",
-        "--env", f"DEVOS_REPO={repo_dir}",
-        "--env", f"DEVOS_TERM_NAME={term_name}",
-        "--env", "DEVOS_RUNTIME=herdr",
-    ]
+    env_vars: dict[str, str] = {
+        "DEVOS_ROLE": role,
+        "DEVOS_BASE_AGENT": role,
+        "DEVOS_AGENT_NAME": agent_name,
+        "DEVOS_FALLBACK": "1" if fallback_flag else "0",
+        "DEVOS_IS_FALLBACK": "1" if fallback_flag else "0",
+        "DEVOS_REPO": repo_dir,
+        "DEVOS_TERM_NAME": term_name,
+        "DEVOS_RUNTIME": "herdr",
+    }
+    if resolved_model:
+        env_vars["DEVOS_AGENT_MODEL"] = resolved_model
     if issue_id:
-        env_args += ["--env", f"DEVOS_ISSUE={issue_id}"]
+        env_vars["DEVOS_ISSUE"] = issue_id
     if parent_pane:
-        env_args += ["--env", f"DEVOS_PARENT_PANE={parent_pane}"]
+        env_vars["DEVOS_PARENT_PANE"] = parent_pane
+    env_vars.update(tracker_env)
+    env_args: list[str] = []
+    for key, val in env_vars.items():
+        env_args += ["--env", f"{key}={val}"]
 
     reg, live_panes = _prune_registry()
     pane_id = ""
@@ -474,43 +629,71 @@ def herdr_start_agent(
             pane_id = str((res.get("root_pane") or {}).get("pane_id") or "")
             tab_id = str((res.get("tab") or {}).get("tab_id") or "")
 
+    safe_agent_name = _sanitize_herdr_agent_name(term_name)
+
     # Save to registry immediately
-    reg[term_name] = {
+    entry: dict[str, Any] = {
         "name": term_name,
         "pane_id": pane_id,
         "tab_id": tab_id,
         "workspace_id": ws_id,
         "role": role,
         "issue": issue_id,
-        "fallback": is_fallback,
+        "fallback": fallback_flag,
         "repo": repo_dir,
         "cwd": cwd,
         "template_name": template_name,
         "template_path": str(template_path.resolve()),
         "parent_pane_id": parent_pane,
         "created_at": int(time.time()),
+        "native_agent": False,
     }
+    reg[term_name] = entry
     _save_registry(reg)
 
-    # Label the pane nicely
+    # Label the pane nicely and wait for the interactive shell
     subprocess.run(_herdr_cmd("pane", "rename", pane_id, term_name), capture_output=True, check=False)
-
-    # Wait for interactive shell in new pane and launch devos-agent-exec
     _wait_shell_ready(pane_id)
-    run_res = subprocess.run(_herdr_cmd("pane", "run", pane_id, full_command), capture_output=True, text=True, check=False)
-    if run_res.returncode != 0:
-        print(f"Aviso: falha ao executar comando no pane {pane_id}: {run_res.stderr.strip()}", file=sys.stderr)
 
-    # Wait for CLI readiness, rename detected agent, and deliver prompt
-    _wait_agent_boot(pane_id, timeout=25.0)
-    safe_agent_name = _sanitize_herdr_agent_name(term_name)
-    subprocess.run(_herdr_cmd("agent", "rename", pane_id, safe_agent_name), capture_output=True, check=False)
+    native = False
+    if kind:
+        start_cmd = _herdr_cmd(
+            "agent", "start", safe_agent_name,
+            "--kind", kind,
+            "--pane", pane_id,
+            "--timeout", "60000",
+        )
+        if resolved_args:
+            start_cmd += ["--", *resolved_args]
+        start_res = subprocess.run(start_cmd, capture_output=True, text=True, check=False)
+        native = start_res.returncode == 0
+        if not native:
+            print(
+                f"Aviso: 'herdr agent start' falhou para '{term_name}' ({(start_res.stderr or '').strip()}); usando pane run.",
+                file=sys.stderr,
+            )
+
+    if native:
+        entry.update({"agent_name": safe_agent_name, "agent_kind": kind, "native_agent": True})
+    else:
+        run_res = subprocess.run(_herdr_cmd("pane", "run", pane_id, full_command), capture_output=True, text=True, check=False)
+        if run_res.returncode != 0:
+            print(f"Aviso: falha ao executar comando no pane {pane_id}: {run_res.stderr.strip()}", file=sys.stderr)
+        _wait_generic_boot(pane_id)
+        subprocess.run(_herdr_cmd("agent", "rename", pane_id, safe_agent_name), capture_output=True, check=False)
+    _save_registry(reg)
 
     full_prompt = f"{body}\n\n---\n\n{task_prompt}".strip() if body else task_prompt
     if full_prompt:
-        _deliver_prompt_herdr(pane_id, full_prompt, template_path=template_path, task_prompt=task_prompt)
+        _deliver_prompt_herdr(
+            pane_id,
+            full_prompt,
+            template_path=template_path,
+            task_prompt=task_prompt,
+            agent_target=safe_agent_name if native else pane_id,
+        )
 
-    return {"reused": False, "pane_id": pane_id, "tab_id": tab_id, "term_name": term_name}
+    return {"reused": False, "pane_id": pane_id, "tab_id": tab_id, "term_name": term_name, "native_agent": native}
 
 
 def cmd_check_credits(args: argparse.Namespace) -> int:
@@ -528,15 +711,11 @@ def cmd_check_credits(args: argparse.Namespace) -> int:
                 print(msg, file=sys.stderr)
             return 1
         is_fallback = bool((entry or {}).get("fallback", False))
-        ag = _run_json(_herdr_cmd("agent", "get", pid))
-        ag_status = str(((ag or {}).get("result") or {}).get("status") or (pane_info or {}).get("agent_status") or "unknown").lower()
-        rd = subprocess.run(
-            _herdr_cmd("pane", "read", pid, "--source", "recent-unwrapped", "--lines", "45"),
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        raw_text = ANSI_RE.sub("", rd.stdout or "")
+        agent_target = _herdr_agent_target(entry, pid)
+        ag = _run_json(_herdr_cmd("agent", "get", agent_target))
+        ag_status = (_agent_status(ag) or str((pane_info or {}).get("agent_status") or "unknown")).lower()
+        _, raw_out, _ = _herdr_read_recent(pid, agent_target, lines=45)
+        raw_text = ANSI_RE.sub("", raw_out or "")
         lines = [ln for ln in raw_text.splitlines() if ln.strip()]
         tail_busy = "\n".join(lines[-12:])
         busy = (ag_status == "working") or (
@@ -608,22 +787,107 @@ def cmd_check_credits(args: argparse.Namespace) -> int:
 def _get_issue_state(issue_id: str, repo_dir: str = "") -> str:
     if not issue_id:
         return ""
-    devos_home = Path(os.environ.get("DEVOS_HOME") or Path(__file__).resolve().parent.parent)
-    ctx = devos_lib.resolve_project_context(devos_home, repo_dir or os.getcwd())
-    plane_env = devos_lib.build_planecli_env(ctx)
-    r = subprocess.run(
-        ["planecli", "--no-cache", "wi", "show", issue_id, "--no-comments", "--json"],
-        capture_output=True,
-        text=True,
-        check=False,
-        env=plane_env,
-    )
-    if r.returncode != 0:
+    ctx = _project_context(repo_dir)
+    adapter_mod = _load_tracker_adapter()
+    if adapter_mod is None:
         return ""
     try:
-        return str(json.loads(r.stdout).get("state") or "")
-    except Exception:
+        issue = adapter_mod.get_tracker_adapter(ctx).get_issue(issue_id)
+    except Exception:  # noqa: BLE001
         return ""
+    return str(getattr(issue, "state", "") or "") if issue else ""
+
+
+def _try_auto_fallback(target: str, devos_bin: str, watch_issue: str, auto_fallback: bool, is_fb: bool, reason: str) -> bool:
+    if not auto_fallback or is_fb:
+        return False
+    cmd = [devos_bin, "fallback", target]
+    if watch_issue:
+        cmd += ["--issue", watch_issue]
+    print(f"{target}: créditos esgotados ({reason}) — reativando automaticamente em fallback...", flush=True)
+    return subprocess.run(cmd, text=True, check=False).returncode == 0
+
+
+def _wait_herdr(target: str, timeout: int, watch_issue: str, auto_fallback: bool, devos_bin: str) -> int:
+    """Native Herdr lifecycle wait (`herdr agent wait`), sliced so the tracker issue can be watched in between."""
+    deadline = time.time() + timeout
+    repo_dir = os.getcwd()
+    initial_state = ""
+    if watch_issue:
+        _, entry0, pane0 = _resolve_herdr_target(target)
+        repo_dir = _herdr_repo_dir(entry0, pane0, repo_dir)
+        initial_state = _get_issue_state(watch_issue, repo_dir=repo_dir)
+
+    last_output: str | None = None
+    quiet_polls = 0
+    while True:
+        remaining = deadline - time.time()
+        if remaining <= 0:
+            break
+        pid, entry, pane_info = _resolve_herdr_target(target)
+        if not pid:
+            print(f"{target}: pane encerrado no Herdr TUI")
+            return 0
+        is_fb = bool((entry or {}).get("fallback", False))
+        repo_dir = _herdr_repo_dir(entry, pane_info, repo_dir)
+        agent_target = _herdr_agent_target(entry, pid)
+
+        chunk_s = min(remaining, HERDR_WAIT_SLICE_SECONDS) if watch_issue else remaining
+        slice_started = time.time()
+        status = _agent_status(
+            _run_json(_herdr_cmd("agent", "wait", agent_target, "--timeout", str(max(int(chunk_s * 1000), 1000))))
+        )
+        if status not in HERDR_SETTLED_STATUSES:
+            status = _agent_status(_run_json(_herdr_cmd("agent", "get", agent_target))) or str(
+                (pane_info or {}).get("agent_status") or ""
+            ).lower()
+
+        if watch_issue and initial_state:
+            cur_state = _get_issue_state(watch_issue, repo_dir=repo_dir)
+            if cur_state and cur_state != initial_state:
+                print(f"{target}: card {watch_issue} mudou de estado no tracker")
+                return 0
+
+        scr = ""
+        settled = status in HERDR_SETTLED_STATUSES
+        if not settled and not status:
+            # Pane not recognized as a native agent: fall back to output quiescence
+            _, scr, _ = _herdr_read_recent(pid, agent_target)
+            quiet_polls = quiet_polls + 1 if scr == last_output else 0
+            last_output = scr
+            settled = quiet_polls >= 2
+            status = "idle" if settled else status
+
+        if settled:
+            if not scr:
+                _, scr, _ = _herdr_read_recent(pid, agent_target)
+            reason, matched = _find_credit_error(scr)
+            if reason:
+                if _try_auto_fallback(target, devos_bin, watch_issue, auto_fallback, is_fb, reason):
+                    quiet_polls = 0
+                    last_output = None
+                    time.sleep(3)
+                    continue
+                print(f"{target}: credit_exhausted ({reason}): {matched}")
+                return 42
+            print(f"{target}: state=live status={status}")
+            return 0
+
+        if time.time() - slice_started < 1.0:
+            time.sleep(3 if not status else 1)
+
+    print(f"{target}: timeout após {timeout}s", file=sys.stderr)
+    return 124
+
+
+def _herdr_repo_dir(entry: dict[str, Any] | None, pane_info: dict[str, Any] | None, default: str) -> str:
+    return str(
+        (entry or {}).get("repo")
+        or (pane_info or {}).get("foreground_cwd")
+        or (pane_info or {}).get("cwd")
+        or (entry or {}).get("cwd")
+        or default
+    )
 
 
 def cmd_wait(args: argparse.Namespace) -> int:
@@ -634,72 +898,36 @@ def cmd_wait(args: argparse.Namespace) -> int:
     auto_fallback = args.auto_fallback
     devos_bin = args.devos_bin
 
+    if rt == "herdr":
+        return _wait_herdr(target, timeout, watch_issue, auto_fallback, devos_bin)
+
     deadline = time.time() + timeout
     idle_hits = 0
     credit_hits = 0
     repo_dir = os.getcwd()
-    if watch_issue and rt == "herdr":
-        _, entry0, pane0 = _resolve_herdr_target(target)
-        repo_dir = str(
-            (entry0 or {}).get("repo")
-            or (pane0 or {}).get("foreground_cwd")
-            or (pane0 or {}).get("cwd")
-            or (entry0 or {}).get("cwd")
-            or repo_dir
-        )
     initial_state = _get_issue_state(watch_issue, repo_dir=repo_dir) if watch_issue else ""
     last_plane_check = time.time()
 
     def try_auto_fallback(is_fb: bool, reason: str) -> bool:
-        if not auto_fallback or is_fb:
-            return False
-        cmd = [devos_bin, "fallback", target]
-        if watch_issue:
-            cmd += ["--issue", watch_issue]
-        print(f"{target}: créditos esgotados ({reason}) — reativando automaticamente em fallback...", flush=True)
-        return subprocess.run(cmd, text=True, check=False).returncode == 0
+        return _try_auto_fallback(target, devos_bin, watch_issue, auto_fallback, is_fb, reason)
 
     while time.time() < deadline:
-        if rt == "herdr":
-            pid, entry, pane_info = _resolve_herdr_target(target)
-            if not pid:
-                print(f"{target}: pane encerrado no Herdr TUI")
-                return 0
-            is_fb = bool((entry or {}).get("fallback", False))
-            ag = _run_json(_herdr_cmd("agent", "get", pid))
-            ag_status = str(((ag or {}).get("result") or {}).get("status") or (pane_info or {}).get("agent_status") or "").lower()
-            scr = subprocess.run(
-                _herdr_cmd("pane", "read", pid, "--source", "recent-unwrapped", "--lines", "45"),
-                capture_output=True,
-                text=True,
-                check=False,
-            ).stdout
-            state = "live"
-            status = ag_status
-            repo_dir = str(
-                (entry or {}).get("repo")
-                or (pane_info or {}).get("foreground_cwd")
-                or (pane_info or {}).get("cwd")
-                or (entry or {}).get("cwd")
-                or repo_dir
-            )
-        else:
-            res = subprocess.run(["hc", "get", target, "--json"], capture_output=True, text=True, check=False)
-            if res.returncode != 0:
-                print(f"Terminal '{target}' não encontrado.", file=sys.stderr)
-                return 1
-            info = json.loads(res.stdout)
-            state = info.get("state", "")
-            status = str(info.get("status") or "").lower()
-            labels = info.get("labels") or {}
-            is_fb = str(labels.get("devos_fallback") or "0") == "1"
-            repo_dir = str(
-                labels.get("devos_repo")
-                or (info.get("foreground") or {}).get("cwd")
-                or info.get("cwd")
-                or repo_dir
-            )
-            scr = subprocess.run(["hc", "read", target, "--lines", "40"], capture_output=True, text=True, check=False).stdout
+        res = subprocess.run(["hc", "get", target, "--json"], capture_output=True, text=True, check=False)
+        if res.returncode != 0:
+            print(f"Terminal '{target}' não encontrado.", file=sys.stderr)
+            return 1
+        info = json.loads(res.stdout)
+        state = info.get("state", "")
+        status = str(info.get("status") or "").lower()
+        labels = info.get("labels") or {}
+        is_fb = str(labels.get("devos_fallback") or "0") == "1"
+        repo_dir = str(
+            labels.get("devos_repo")
+            or (info.get("foreground") or {}).get("cwd")
+            or info.get("cwd")
+            or repo_dir
+        )
+        scr = subprocess.run(["hc", "read", target, "--lines", "40"], capture_output=True, text=True, check=False).stdout
 
         clean_scr = ANSI_RE.sub("", scr or "")
         tail = "\n".join(clean_scr.splitlines()[-12:])
@@ -708,7 +936,7 @@ def cmd_wait(args: argparse.Namespace) -> int:
             last_plane_check = time.time()
             cur_state = _get_issue_state(watch_issue, repo_dir=repo_dir)
             if cur_state and cur_state != initial_state:
-                print(f"{target}: card {watch_issue} mudou de estado no Plane")
+                print(f"{target}: card {watch_issue} mudou de estado no tracker")
                 return 0
 
         if state == "finished" or status in ("done", "blocked", "error"):
@@ -750,7 +978,7 @@ def cmd_wait(args: argparse.Namespace) -> int:
                 if watch_issue and initial_state:
                     cur_state = _get_issue_state(watch_issue, repo_dir=repo_dir)
                     if cur_state and cur_state != initial_state:
-                        print(f"{target}: card {watch_issue} mudou de estado no Plane")
+                        print(f"{target}: card {watch_issue} mudou de estado no tracker")
                         return 0
                 reason, matched = _find_credit_error(scr)
                 if reason:
@@ -778,11 +1006,11 @@ def cmd_send(args: argparse.Namespace) -> int:
     message = args.message
 
     if rt == "herdr":
-        pid, _, _ = _resolve_herdr_target(target)
+        pid, entry, _ = _resolve_herdr_target(target)
         if not pid:
             print(f"Erro: terminal/pane '{target}' não encontrado no Herdr TUI.", file=sys.stderr)
             return 1
-        _deliver_prompt_herdr(pid, message)
+        _deliver_prompt_herdr(pid, message, agent_target=_herdr_agent_target(entry, pid))
         return 0
     else:
         return subprocess.run(["hc", "send", target, message], check=False).returncode
@@ -791,18 +1019,26 @@ def cmd_send(args: argparse.Namespace) -> int:
 def cmd_read(args: argparse.Namespace) -> int:
     rt = detect_runtime(args.runtime)
     target = args.target
-    lines = str(args.lines)
+    lines = int(args.lines)
     if rt == "herdr":
-        pid, _, _ = _resolve_herdr_target(target)
+        pid, entry, _ = _resolve_herdr_target(target)
         if not pid:
             print(f"Erro: terminal/pane '{target}' não encontrado no Herdr TUI.", file=sys.stderr)
             return 1
-        return subprocess.run(
-            _herdr_cmd("pane", "read", pid, "--source", "recent-unwrapped", "--lines", lines),
-            check=False,
-        ).returncode
+        agent_target = ""
+        if (entry or {}).get("native_agent"):
+            agent_target = _herdr_agent_target(entry, pid)
+        elif pid in _herdr_live_agents():
+            agent_target = pid
+        rc, out, err = _herdr_read_recent(pid, agent_target, lines=lines)
+        if rc != 0:
+            print(err.strip() or f"Erro ao ler pane {pid}.", file=sys.stderr)
+            return rc
+        sys.stdout.write(out)
+        sys.stdout.flush()
+        return 0
     else:
-        return subprocess.run(["hc", "read", target, "--lines", lines], check=False).returncode
+        return subprocess.run(["hc", "read", target, "--lines", str(lines)], check=False).returncode
 
 
 def cmd_kill(args: argparse.Namespace) -> int:
@@ -833,61 +1069,149 @@ def cmd_kill(args: argparse.Namespace) -> int:
 
 def cmd_ps(args: argparse.Namespace) -> int:
     rt = detect_runtime(args.runtime)
+    as_json = bool(getattr(args, "json_out", False))
     if rt == "herdr":
         reg, live_panes = _prune_registry()
         agents = _herdr_live_agents()
-        print(f"Runtime: herdr (TUI) | Panes gerenciados pelo devos: {len(reg)} | Total panes abertos: {len(live_panes)}")
-        print(f"{'NOME':<26} {'PANE':<10} {'ROLE':<14} {'ISSUE':<12} {'FB':<4} {'STATUS':<10} {'CWD'}")
-        print("-" * 110)
+        rows: list[dict[str, Any]] = []
         for name, e in sorted(reg.items()):
             pid = str(e.get("pane_id") or "")
             pinfo = live_panes.get(pid) or {}
             ag = agents.get(pid) or {}
-            st = str(ag.get("status") or pinfo.get("agent_status") or "live")
-            fb = "sim" if e.get("fallback") else "não"
-            cwd = str(pinfo.get("foreground_cwd") or e.get("cwd") or "")
-            print(f"{name:<26} {pid:<10} {str(e.get('role') or '-'):<14} {str(e.get('issue') or '-'):<12} {fb:<4} {st:<10} {cwd}")
+            rows.append(
+                {
+                    "name": name,
+                    "pane_id": pid,
+                    "tab_id": str(e.get("tab_id") or ""),
+                    "role": str(e.get("role") or ""),
+                    "issue": str(e.get("issue") or ""),
+                    "is_fallback": bool(e.get("fallback")),
+                    "native_agent": bool(e.get("native_agent")),
+                    "agent_kind": str(e.get("agent_kind") or ""),
+                    "status": str(ag.get("agent_status") or ag.get("status") or pinfo.get("agent_status") or "live"),
+                    "cwd": str(pinfo.get("foreground_cwd") or e.get("cwd") or ""),
+                }
+            )
+        if as_json:
+            print(
+                json.dumps(
+                    {"runtime": "herdr", "managed_count": len(rows), "total_panes": len(live_panes), "agents": rows},
+                    ensure_ascii=False,
+                )
+            )
+            return 0
+        print(f"Runtime: herdr (TUI) | Panes gerenciados pelo devos: {len(rows)} | Total panes abertos: {len(live_panes)}")
+        print(f"{'NOME':<26} {'PANE':<10} {'ROLE':<14} {'ISSUE':<12} {'FB':<4} {'STATUS':<10} {'CWD'}")
+        print("-" * 110)
+        for r in rows:
+            fb = "sim" if r["is_fallback"] else "não"
+            print(
+                f"{r['name']:<26} {r['pane_id']:<10} {(r['role'] or '-'):<14} {(r['issue'] or '-'):<12} {fb:<4} {r['status']:<10} {r['cwd']}"
+            )
         return 0
-    else:
+
+    if not as_json:
         return subprocess.run(["hc", "ls", "--table"], check=False).returncode
+    ls = _run_json(["hc", "ls", "--json"])
+    terms = (ls.get("terminals") if isinstance(ls, dict) else ls) or []
+    rows = []
+    for x in terms:
+        if not isinstance(x, dict):
+            continue
+        labels = x.get("labels") or {}
+        rows.append(
+            {
+                "name": str(x.get("name") or x.get("address") or ""),
+                "pane_id": str(x.get("address") or ""),
+                "role": str(labels.get("devos_role") or ""),
+                "issue": str(labels.get("devos_issue") or ""),
+                "is_fallback": str(labels.get("devos_fallback") or "0") == "1",
+                "state": str(x.get("state") or ""),
+                "status": str(x.get("status") or ""),
+                "cwd": str((x.get("foreground") or {}).get("cwd") or x.get("cwd") or ""),
+            }
+        )
+    managed = [r for r in rows if r["role"]]
+    print(json.dumps({"runtime": "hc", "managed_count": len(managed), "agents": rows}, ensure_ascii=False))
+    return 0
 
 
 def cmd_watch(args: argparse.Namespace) -> int:
     rt = detect_runtime(args.runtime)
+    as_json = bool(getattr(args, "json_out", False))
+
+    def fail(msg: str) -> int:
+        if as_json:
+            print(json.dumps({"runtime": rt, "ok": False, "error": msg}, ensure_ascii=False))
+        else:
+            print(msg, file=sys.stderr)
+        return 1
+
     if rt == "herdr":
         if not _herdr_server_running():
-            print("Erro: Herdr TUI não está rodando nesta sessão.", file=sys.stderr)
-            return 1
+            return fail("Erro: Herdr TUI não está rodando nesta sessão.")
         reg, live_panes = _prune_registry()
+        agents = [
+            {
+                "name": name,
+                "pane_id": str(e.get("pane_id") or ""),
+                "tab_id": str(e.get("tab_id") or ""),
+                "role": str(e.get("role") or ""),
+            }
+            for name, e in sorted(reg.items())
+            if e.get("pane_id") in live_panes
+        ]
+        if as_json:
+            print(json.dumps({"runtime": "herdr", "ok": True, "managed_count": len(agents), "agents": agents}, ensure_ascii=False))
+            return 0
         if not reg:
             print("==> Herdr TUI ativo. Nenhum agente devos em execução no momento.")
             return 0
         print(f"==> Herdr TUI ativo: {len(reg)} agente(s) já estão abertos diretamente em panes/abas do Herdr:")
-        for name, e in sorted(reg.items()):
-            pid = e.get("pane_id")
-            if pid in live_panes:
-                print(f"  - {name} (pane={pid}, tab={e.get('tab_id')}, role={e.get('role')})")
+        for a in agents:
+            print(f"  - {a['name']} (pane={a['pane_id']}, tab={a['tab_id']}, role={a['role']})")
         return 0
+
+    if not _herdr_app_running():
+        return fail("Herdr GUI (herdr-app) não está aberto nesta sessão (e HERDR_ENV não está ativo).")
+    # Delegate to hc/herdr-app layout sync
+    ls = _run_json(["hc", "ls", "--json"]) or {}
+    terms = ls.get("terminals") or []
+    synced: list[str] = []
+    for x in terms:
+        if x.get("state") == "live" and (x.get("name") or "").startswith("manager-"):
+            hc_attach_pane(x["address"], "tab")
+            synced.append(str(x["address"]))
+    prefixes = ("po-", "architect-", "sm-", "dev-", "qa-", "security-", "devops-")
+    for x in terms:
+        labels = x.get("labels") or {}
+        name = x.get("name") or ""
+        if x.get("state") == "live" and (
+            (labels.get("devos_role") and labels.get("devos_role") != "manager") or name.startswith(prefixes)
+        ):
+            hc_attach_pane(x["address"], "auto")
+            synced.append(str(x["address"]))
+    if as_json:
+        print(json.dumps({"runtime": "hc", "ok": True, "managed_count": len(synced), "agents": synced}, ensure_ascii=False))
     else:
-        if not _herdr_app_running():
-            print("Herdr GUI (herdr-app) não está aberto nesta sessão (e HERDR_ENV não está ativo).", file=sys.stderr)
-            return 1
-        # Delegate to hc/herdr-app layout sync
-        ls = _run_json(["hc", "ls", "--json"]) or {}
-        terms = ls.get("terminals") or []
-        for x in terms:
-            if x.get("state") == "live" and (x.get("name") or "").startswith("manager-"):
-                hc_attach_pane(x["address"], "tab")
-        prefixes = ("po-", "architect-", "sm-", "dev-", "qa-", "security-", "devops-")
-        for x in terms:
-            labels = x.get("labels") or {}
-            name = x.get("name") or ""
-            if x.get("state") == "live" and (
-                (labels.get("devos_role") and labels.get("devos_role") != "manager") or name.startswith(prefixes)
-            ):
-                hc_attach_pane(x["address"], "auto")
         print("==> Panes sincronizados no Herdr GUI.")
-        return 0
+    return 0
+
+
+def hc_rename_tab(term_id: str, name: str) -> bool:
+    """Best-effort rename of the herdr-app tab holding `term_id`; never raises."""
+    if not term_id or not name or not _herdr_app_running():
+        return False
+    try:
+        r = subprocess.run(
+            ["herdr-app", "do", "tab.rename", "--terminal", term_id, "--name", name],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return False
+    return r.returncode == 0
 
 
 def hc_attach_pane(target_name: str, mode: str = "auto") -> None:
@@ -921,6 +1245,7 @@ def hc_attach_pane(target_name: str, mode: str = "auto") -> None:
     if mode == "tab":
         subprocess.run(["herdr-app", "do", "terminal.keep", "--terminal", term_id, "--place", "tab"], capture_output=True, check=False)
         subprocess.run(["herdr-app", "do", "agent.focus", "--terminal", term_id], capture_output=True, check=False)
+        hc_rename_tab(str(term_id), str(info.get("name") or target_name))
         return
 
     if manager_tab_terms:
@@ -1054,9 +1379,11 @@ def main() -> int:
     p_kill.set_defaults(func=cmd_kill)
 
     p_ps = sub.add_parser("ps")
+    p_ps.add_argument("--json", dest="json_out", action="store_true")
     p_ps.set_defaults(func=cmd_ps)
 
     p_watch = sub.add_parser("watch")
+    p_watch.add_argument("--json", dest="json_out", action="store_true")
     p_watch.set_defaults(func=cmd_watch)
 
     p_info = sub.add_parser("get-info")

@@ -75,12 +75,12 @@ Quando um agente fica sem créditos / atinge limite de uso / cota (`out of credi
 
 Quer adicionar, por exemplo, um `dev-mobile` ou `data-engineer` **apenas no projeto atual**?
 
-1. Crie `.devos/agents/dev-mobile.yaml` copiando `.devos/agents/dev-frontend.yaml` e ajustando `name`, `description`, `plane.user` e `prompt`.
-2. Recarregue os templates e configure/valide o token dele no Plane:
+1. Crie `.devos/agents/dev-mobile.yaml` copiando `.devos/agents/dev-frontend.yaml` e ajustando `name`, `description`, `tracker.user` e `prompt`.
+2. Recarregue os templates e configure/valide o token dele no tracker:
    ```bash
    devos agents reload
-   printf '%s\n' "$MOBILE_TOKEN" | devos plane auth set dev-mobile --email dev-mobile@sua-org.com --token-stdin --check
-   devos plane auth check
+   printf '%s\n' "$MOBILE_TOKEN" | devos tracker auth set dev-mobile --email dev-mobile@sua-org.com --token-stdin --check
+   devos tracker auth check
    ```
    *(Se estiver rodando apenas o sandbox Docker local em `plane/`, você pode usar `devos plane sandbox provision-agents`.)*
 3. Ele já aparece em `devos agents ls` e possui usuário + token próprios no projeto!
@@ -110,42 +110,55 @@ Para adicionar uma nova stack no projeto (ex.: Python/FastAPI, Go, React/Next.js
 
 ---
 
-## 4. Customizando Estrutura do Plane e Skills por Projeto
+## 4. Customizando Estrutura do Tracker, Docs e Skills por Projeto
 
-- **Fluxo do Plane (`.devos/plane.yaml`):**
+- **Fluxo do Issue Tracker (`.devos/tracker.yaml`):**
   ```bash
-  devos plane show      # exibe estados, gates, labels e campos ativos
-  devos plane pull      # importa a configuração atual do projeto no Plane
-  devos plane diff      # mostra o plano de criação/atualização/remoção sem alterar nada
-  devos plane apply     # aplica no Plane com confirmação explícita
+  devos tracker show    # exibe estados, gates, labels e campos ativos
+  devos tracker pull    # importa a configuração atual do projeto no tracker
+  devos tracker diff    # mostra o plano de criação/atualização/remoção sem alterar nada
+  devos tracker apply   # aplica no tracker com confirmação explícita
+  devos tracker issue <ID> [--json]      # consulta um card via TrackerAdapter
+  devos tracker board [--state <ESTADO>] [--json]
+  ```
+- **Docs / Specs (`.devos/config.toml` `[docs]`):**
+  ```bash
+  devos docs ls [--kind rfc|adr|retro|spec|doc] [--json]
+  devos docs publish --title "<Título>" --kind rfc [--issue <ID>] --file rfc.md
+  devos docs read <ref>
   ```
 - **Skills (`.devos/skills.yaml` e `.devos/skills/<nome>/SKILL.md`):**
   ```bash
-  devos skills ls       # lista skills habilitadas no projeto e por agente
-  devos skills sync     # sincroniza symlinks em .agents/skills/
+  devos skills ls [--json]   # lista skills habilitadas no projeto e por agente
+  devos skills sync          # sincroniza symlinks em .agents/skills/
   ```
 
-### 4.1. Múltiplos Workspaces / Plane Remoto por Projeto
+### 4.1. Múltiplos Workspaces / Tracker Remoto por Projeto
 
-Você pode apontar cada repositório para uma instância ou workspace diferente no Plane remoto sem precisar reconfigurar `~/.plane_api` toda hora:
+Você pode apontar cada repositório para uma instância ou workspace diferente no tracker remoto sem precisar reconfigurar `~/.plane_api` toda hora:
 
 ```toml
 # .devos/config.toml
-[plane]
+[tracker]
+provider = "plane"
 base_url = "https://api.plane.so"   # ou https://plane.outra-org.com
 workspace = "cliente-x"
 project = "APP"
+
+[docs]
+provider = "repo-markdown"          # ou "plane-pages"
+dir = "docs"
 ```
 
-- **Tokens isolados por instância e workspace:** os tokens gravados por `devos plane auth set` ficam em `secrets/plane-tokens/instances/<instance_key>/by-email/` (e `default.token` quando configurado com `--default`).
-- **Fallback `--default`:** se o time não criar contas separadas por agente no Plane remoto, cadastre um único token padrão (`devos plane auth set --default --token-stdin --check`) — agentes sem token individual usam automaticamente o token `--default` daquela instância/workspace.
-- **Injeção automática em runtime:** `devos-agent-exec`, `devos run` e `devos board` exportam automaticamente `PLANE_BASE_URL`, `PLANE_WORKSPACE` e `PLANE_API_KEY` resolvidos para o projeto atual.
+- **Tokens isolados por instância e workspace:** os tokens gravados por `devos tracker auth set` ficam em `secrets/plane-tokens/instances/<instance_key>/by-email/` (e `default.token` quando configurado com `--default`).
+- **Fallback `--default`:** se o time não criar contas separadas por agente no tracker remoto, cadastre um único token padrão (`devos tracker auth set --default --token-stdin --check`) — agentes sem token individual usam automaticamente o token `--default` daquela instância/workspace.
+- **Injeção automática em runtime:** `devos-agent-exec`, `devos run`, `devos tracker` e `devos board` exportam automaticamente `PLANE_BASE_URL`, `PLANE_WORKSPACE` e `PLANE_API_KEY` resolvidos para o projeto atual.
 - **Gestão e verificação:**
   ```bash
-  devos plane auth set <agente> --email <email> --token-stdin --check
-  devos plane auth status --json
-  devos plane auth check
-  devos plane auth remove <agente>   # ou --default
+  devos tracker auth set <agente> --email <email> --token-stdin --check
+  devos tracker auth status --json
+  devos tracker auth check
+  devos tracker auth remove <agente>   # ou --default
   ```
 
 ---
@@ -170,8 +183,9 @@ project = "APP"
 - Se você subiu a aplicação com `docker compose up -d` na porta `4200`, o Playwright (`ng serve` na porta `4200`) vai acusar porta ocupada.
 - **Solução:** rode `docker compose down` antes de rodar `npm run e2e` localmente, e suba novamente com `docker compose up -d --build` para a validação ao vivo.
 
-### 5.4. Cache do `planecli`
-- Logo após outro agente atualizar um card, use sempre `planecli --no-cache wi show <ID>` ou `planecli --no-cache wi ls -p "<PROJETO>"` para garantir leitura fresca do servidor.
+### 5.4. Leitura fresca do card (`devos tracker issue` / cache do `planecli`)
+- Para consultar o card pelo contrato unificado do `devos`, use `devos tracker issue <ID> [--json]` ou `devos board [--state <ESTADO>]` (o adapter já consulta o Plane com `--no-cache`).
+- Ao usar `planecli` diretamente para mutações (`wi update`, `wi comment`, `cycle add-item`), prefira sempre `--no-cache` nas leituras manuais (`planecli --no-cache wi show <ID>`).
 
 ### 5.5. Memória fragmentada entre worktrees (`ai-memory`)
 - Como cada worktree fica em `../.worktrees/<repo>/<ISSUE-ID>`, sem o arquivo `.ai-memory.toml` o harness pode indexar memórias sob o nome `<ISSUE-ID>` em vez do nome do projeto.

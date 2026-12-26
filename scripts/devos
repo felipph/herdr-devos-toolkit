@@ -14,13 +14,13 @@ HERDR_RT="${DEVOS_HOME}/scripts/herdr_runtime.py"
 
 usage() {
   cat <<EOF
-devos — Orquestrador por projeto entre Plane e Herdr (TUI 'herdr' e GUI 'hc'/'herdr-app')
+devos — Orquestrador por projeto entre Issue Tracker, Docs e Herdr (TUI 'herdr' e GUI 'hc'/'herdr-app')
 
 Comandos:
   devos init [-p "<PROJETO>"] [opções]           Inicializa ou migra o projeto atual para .devos/
   devos manager [--repo <PATH>] [--attach] [--fallback] [--runtime <auto|herdr|hc>]
                                                  Abre/foca o agente gerente do projeto
-  devos run <ISSUE-ID> [opções]                  Lê o estado do card no Plane e sobe o agente do projeto
+  devos run <ISSUE-ID> [opções]                  Lê o estado do card no tracker e sobe o agente do projeto
     --role <nome>                                Força um agente específico de .devos/agents/<nome>.yaml
     --repo <PATH>                                Caminho do repositório alvo (padrão: diretório atual)
     --fallback                                   Inicia diretamente no runner/modelo de fallback do agente
@@ -36,29 +36,40 @@ Comandos:
     --no-pane                                    Não abre pane dividido
     --force                                      Permite reativar mesmo se já estiver em fallback
   devos check-credits <terminal> [--json]        Verifica erro de créditos/cota no terminal (exit 42 se sem créditos)
-  devos wait <terminal> [opções]                 Aguarda turno / mudança no Plane (exit 42 se sem créditos)
-    --issue <ID>                                 Também detecta mudança de estado do card no Plane
+  devos wait <terminal> [opções]                 Aguarda turno / mudança no tracker (exit 42 se sem créditos)
+    --issue <ID>                                 Também detecta mudança de estado do card no tracker
     --timeout <S>                                Tempo máximo em segundos (padrão: 300)
     --auto-fallback                              Reativa automaticamente no fallback se detectar falta de créditos
-  devos ps | ls                                  Lista agentes/terminais ativos (Herdr TUI ou hc)
-  devos send <target> "<mensagem>"               Envia mensagem para um agente/pane (compatível com Herdr TUI e hc)
+  devos ps | ls [--json] [--runtime <auto|herdr|hc>]
+                                                 Lista agentes/terminais ativos (Herdr TUI ou hc)
+  devos send <target> "<mensagem>"               Envia mensagem para um agente/pane (Herdr TUI e hc)
   devos read <target> [--lines N]                Lê saída recente do terminal/pane (Herdr TUI ou hc)
   devos kill <target>                            Encerra e limpa agente/pane (Herdr TUI ou hc)
-  devos watch                                    Sincroniza panes no Herdr GUI ou lista panes ativos no Herdr TUI
-  devos agents <ls|reload> [--repo <P>] [--global]
+  devos watch [--json] [--runtime <auto|herdr|hc>]
+                                                 Lista/sincroniza panes ativos (Herdr TUI ou hc)
+  devos agents <ls|reload> [--repo <P>] [--global] [--json]
                                                  Lista ou recompila agentes do projeto (.devos/agents) ou globais
-  devos skills <ls|sync> [--repo <P>] [--global] Lista ou sincroniza skills do projeto (.devos/skills.yaml -> .agents/skills)
-  devos playbooks ls [--repo <P>] [--global]     Lista playbooks ativos do projeto (.devos/playbooks/) e catálogo do toolkit
-  devos doctor [--repo <P>] [--no-live] [--sandbox] [--json]
-                                                 Diagnóstico do ambiente, projeto .devos/, Plane remoto, skills e tokens
-  devos plane <auth|pull|diff|apply|show|sandbox>
-                                                 Gerencia o Plane remoto (API-first):
-                                                   auth <set|status|check|remove>  Credenciais por workspace/agente
-                                                   pull | diff | apply | show      Sincroniza estrutura (.devos/plane.yaml)
-                                                   sandbox <up|down|status|logs|provision-agents>
-                                                                                   Sandbox Docker local opcional para E2E
+  devos skills <ls|sync> [--repo <P>] [--global] [--json]
+                                                 Lista ou sincroniza skills do projeto (.devos/skills.yaml -> .agents/skills)
+  devos playbooks ls [--repo <P>] [--global] [--json]
+                                                 Lista playbooks ativos (.devos/playbooks/) e catálogo do toolkit
+  devos doctor [--repo <P>] [--global] [--no-live] [--sandbox] [--json]
+                                                 Diagnóstico do ambiente, projeto .devos/, tracker, docs, skills e tokens
+  devos tracker <show|pull|diff|apply|auth|issue|board>
+                                                 Gerencia o issue tracker do projeto (.devos/tracker.yaml):
+                                                   show | pull | diff | apply      Sincroniza estrutura do fluxo/labels
+                                                   auth <set|status|check|remove>  Credenciais por instância/workspace
+                                                   issue <ID> [--json]             Consulta um card via adapter
+                                                   board [PROJECT] [--state <S>]   Lista cards do projeto
+  devos docs <ls|publish|read>                   Gerencia documentação formal (.devos/config.toml [docs]):
+                                                   ls [--kind rfc|adr|retro|spec|doc] [--json]
+                                                   publish --title "<T>" [--kind ...] [--file P|--content C|--stdin]
+                                                   read <ref>
+  devos plane sandbox <up|down|status|logs|provision-agents>
+                                                 Sandbox Docker local opcional de Plane para testes E2E (plane/)
   devos memory <status|search|setup>             Consulta e gerencia a memória persistente (ai-memory)
-  devos board [PROJECT]                          Lista cards do projeto no Plane
+  devos board [PROJECT] [--state <ESTADO>] [--repo <P>] [--json]
+                                                 Lista cards do projeto no tracker
   devos runtime [--repo <PATH>]                  Exibe runtime detectado (herdr/hc) e contexto do projeto atual
 EOF
   exit 1
@@ -70,9 +81,43 @@ read_ctx_key() {
   python3 "${DEVOS_LIB}" --devos-home "${DEVOS_HOME}" --repo "${repo_dir}" context --key "${key}" 2>/dev/null || true
 }
 
-load_plane_env() {
+load_tracker_env() {
   local repo_dir="${1:-$(pwd)}"
-  eval "$(python3 "${DEVOS_LIB}" --devos-home "${DEVOS_HOME}" --repo "${repo_dir}" plane-env --shell 2>/dev/null || true)"
+  eval "$(python3 "${DEVOS_LIB}" --devos-home "${DEVOS_HOME}" --repo "${repo_dir}" tracker-env --shell 2>/dev/null || true)"
+}
+
+run_tracker_board() {
+  local repo_dir
+  repo_dir="$(pwd)"
+  local project=""
+  local state_filter=""
+  local json_out=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --repo)       repo_dir="$(cd "$2" && pwd)"; shift 2 ;;
+      -p|--project) project="$2"; shift 2 ;;
+      --state)      state_filter="$2"; shift 2 ;;
+      --json)       json_out=1; shift ;;
+      -h|--help)
+        echo "Uso: devos board [PROJECT] [--state <ESTADO>] [--repo <PATH>] [--json]"
+        return 0
+        ;;
+      -*)           echo "Opção desconhecida: $1" >&2; return 1 ;;
+      *)
+        if [[ -z "${project}" ]]; then
+          project="$1"; shift
+        else
+          echo "Argumento inesperado: $1" >&2; return 1
+        fi
+        ;;
+    esac
+  done
+  load_tracker_env "${repo_dir}"
+  local cmd=(python3 "${DEVOS_LIB}" --devos-home "${DEVOS_HOME}" --repo "${repo_dir}" tracker-board)
+  [[ -n "${project}" ]] && cmd+=(-p "${project}")
+  [[ -n "${state_filter}" ]] && cmd+=(--state "${state_filter}")
+  [[ "${json_out}" -eq 1 ]] && cmd+=(--json)
+  "${cmd[@]}"
 }
 
 resolve_runtime() {
@@ -126,8 +171,8 @@ case "${SUBCMD}" in
     python3 "${DEVOS_LIB}" --devos-home "${DEVOS_HOME}" --repo "${REPO_DIR}" context
     ;;
 
-  plane)
-    ACTION="${1:-status}"
+  tracker)
+    ACTION="${1:-show}"
     shift || true
     case "${ACTION}" in
       auth)
@@ -141,20 +186,20 @@ case "${SUBCMD}" in
           set)
             while [[ $# -gt 0 ]]; do
               case "$1" in
-                --repo)        REPO_DIR="$(cd "$2" && pwd)"; shift 2 ;;
-                --global)      GLOBAL_FLAG=(--global); shift ;;
-                --default)     EXTRA_FLAGS+=(--default); shift ;;
-                --email)       EXTRA_FLAGS+=(--email "$2"); shift 2 ;;
-                --token)       EXTRA_FLAGS+=(--token "$2"); shift 2 ;;
-                --token-stdin) EXTRA_FLAGS+=(--token-stdin); shift ;;
-                --base-url)    EXTRA_FLAGS+=(--base-url "$2"); shift 2 ;;
+                --repo)         REPO_DIR="$(cd "$2" && pwd)"; shift 2 ;;
+                --global)       GLOBAL_FLAG=(--global); shift ;;
+                --default)      EXTRA_FLAGS+=(--default); shift ;;
+                --email)        EXTRA_FLAGS+=(--email "$2"); shift 2 ;;
+                --token)        EXTRA_FLAGS+=(--token "$2"); shift 2 ;;
+                --token-stdin)  EXTRA_FLAGS+=(--token-stdin); shift ;;
+                --base-url)     EXTRA_FLAGS+=(--base-url "$2"); shift 2 ;;
                 --workspace|-w) EXTRA_FLAGS+=(--workspace "$2"); shift 2 ;;
-                --check)       EXTRA_FLAGS+=(--check); shift ;;
+                --check)        EXTRA_FLAGS+=(--check); shift ;;
                 -h|--help)
-                  echo "Uso: devos plane auth set [<agente>|--default] [--email <EMAIL>] [--token <TOK>|--token-stdin] [--base-url <URL>] [--workspace <SLUG>] [--repo <PATH>] [--global] [--check]"
+                  echo "Uso: devos tracker auth set [<agente>|--default] [--email <EMAIL>] [--token <TOK>|--token-stdin] [--base-url <URL>] [--workspace <SLUG>] [--repo <PATH>] [--global] [--check]"
                   exit 0
                   ;;
-                -*)            echo "Opção desconhecida: $1" >&2; exit 1 ;;
+                -*)             echo "Opção desconhecida: $1" >&2; exit 1 ;;
                 *)
                   if [[ -z "${TARGET_AGENT}" ]]; then
                     TARGET_AGENT="$1"; shift
@@ -164,7 +209,7 @@ case "${SUBCMD}" in
                   ;;
               esac
             done
-            AUTH_CMD=(python3 "${DEVOS_LIB}" --devos-home "${DEVOS_HOME}" --repo "${REPO_DIR}" ${GLOBAL_FLAG[@]+"${GLOBAL_FLAG[@]}"} plane-auth-set)
+            AUTH_CMD=(python3 "${DEVOS_LIB}" --devos-home "${DEVOS_HOME}" --repo "${REPO_DIR}" ${GLOBAL_FLAG[@]+"${GLOBAL_FLAG[@]}"} tracker-auth-set)
             [[ -n "${TARGET_AGENT}" ]] && AUTH_CMD+=("${TARGET_AGENT}")
             AUTH_CMD+=(${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"})
             "${AUTH_CMD[@]}"
@@ -181,14 +226,14 @@ case "${SUBCMD}" in
                 --workspace|-w) EXTRA_FLAGS+=(--workspace "$2"); shift 2 ;;
                 --json)         EXTRA_FLAGS+=(--json); shift ;;
                 -h|--help)
-                  echo "Uso: devos plane auth ${AUTH_ACTION} [--repo <PATH>] [--global] [--check] [--base-url <URL>] [--workspace <SLUG>] [--json]"
+                  echo "Uso: devos tracker auth ${AUTH_ACTION} [--repo <PATH>] [--global] [--check] [--base-url <URL>] [--workspace <SLUG>] [--json]"
                   exit 0
                   ;;
                 *)              echo "Opção desconhecida: $1" >&2; exit 1 ;;
               esac
             done
             [[ "${HAS_CHECK}" -eq 1 ]] && EXTRA_FLAGS+=(--check)
-            python3 "${DEVOS_LIB}" --devos-home "${DEVOS_HOME}" --repo "${REPO_DIR}" ${GLOBAL_FLAG[@]+"${GLOBAL_FLAG[@]}"} plane-auth-status ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"}
+            python3 "${DEVOS_LIB}" --devos-home "${DEVOS_HOME}" --repo "${REPO_DIR}" ${GLOBAL_FLAG[@]+"${GLOBAL_FLAG[@]}"} tracker-auth-status ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"}
             ;;
           remove|rm)
             while [[ $# -gt 0 ]]; do
@@ -200,7 +245,7 @@ case "${SUBCMD}" in
                 --base-url)     EXTRA_FLAGS+=(--base-url "$2"); shift 2 ;;
                 --workspace|-w) EXTRA_FLAGS+=(--workspace "$2"); shift 2 ;;
                 -h|--help)
-                  echo "Uso: devos plane auth remove [<agente>|--default] [--email <EMAIL>] [--base-url <URL>] [--workspace <SLUG>] [--repo <PATH>] [--global]"
+                  echo "Uso: devos tracker auth remove [<agente>|--default] [--email <EMAIL>] [--base-url <URL>] [--workspace <SLUG>] [--repo <PATH>] [--global]"
                   exit 0
                   ;;
                 -*)             echo "Opção desconhecida: $1" >&2; exit 1 ;;
@@ -213,17 +258,173 @@ case "${SUBCMD}" in
                   ;;
               esac
             done
-            AUTH_CMD=(python3 "${DEVOS_LIB}" --devos-home "${DEVOS_HOME}" --repo "${REPO_DIR}" ${GLOBAL_FLAG[@]+"${GLOBAL_FLAG[@]}"} plane-auth-remove)
+            AUTH_CMD=(python3 "${DEVOS_LIB}" --devos-home "${DEVOS_HOME}" --repo "${REPO_DIR}" ${GLOBAL_FLAG[@]+"${GLOBAL_FLAG[@]}"} tracker-auth-remove)
             [[ -n "${TARGET_AGENT}" ]] && AUTH_CMD+=("${TARGET_AGENT}")
             AUTH_CMD+=(${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"})
             "${AUTH_CMD[@]}"
             ;;
           *)
-            echo "Uso: devos plane auth <set|status|check|remove> [opções]" >&2
+            echo "Uso: devos tracker auth <set|status|check|remove> [opções]" >&2
             exit 1
             ;;
         esac
         ;;
+      show)
+        REPO_DIR="$(pwd)"
+        GLOBAL_FLAG=()
+        while [[ $# -gt 0 ]]; do
+          case "$1" in
+            --repo)    REPO_DIR="$(cd "$2" && pwd)"; shift 2 ;;
+            --global)  GLOBAL_FLAG=(--global); shift ;;
+            -h|--help) echo "Uso: devos tracker show [--repo <PATH>] [--global]"; exit 0 ;;
+            *)         echo "Opção desconhecida: $1" >&2; exit 1 ;;
+          esac
+        done
+        python3 "${DEVOS_LIB}" --devos-home "${DEVOS_HOME}" --repo "${REPO_DIR}" ${GLOBAL_FLAG[@]+"${GLOBAL_FLAG[@]}"} tracker-show
+        ;;
+      pull)
+        REPO_DIR="$(pwd)"
+        PROJ_ARG=""
+        EXTRA_FLAGS=()
+        while [[ $# -gt 0 ]]; do
+          case "$1" in
+            --repo)       REPO_DIR="$(cd "$2" && pwd)"; shift 2 ;;
+            -p|--project) PROJ_ARG="$2"; shift 2 ;;
+            -y|--yes)     EXTRA_FLAGS+=(--yes); shift ;;
+            -h|--help)    echo "Uso: devos tracker pull [-p <PROJETO>] [-y|--yes] [--repo <PATH>]"; exit 0 ;;
+            *)            echo "Opção desconhecida: $1" >&2; exit 1 ;;
+          esac
+        done
+        PULL_CMD=(python3 "${DEVOS_LIB}" --devos-home "${DEVOS_HOME}" --repo "${REPO_DIR}" tracker-pull ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"})
+        [[ -n "${PROJ_ARG}" ]] && PULL_CMD+=(-p "${PROJ_ARG}")
+        "${PULL_CMD[@]}"
+        ;;
+      diff|apply)
+        REPO_DIR="$(pwd)"
+        PROJ_ARG=""
+        GLOBAL_FLAG=()
+        EXTRA_FLAGS=()
+        [[ "${ACTION}" == "diff" ]] && EXTRA_FLAGS+=(--dry-run)
+        while [[ $# -gt 0 ]]; do
+          case "$1" in
+            --repo)           REPO_DIR="$(cd "$2" && pwd)"; shift 2 ;;
+            -p|--project)     PROJ_ARG="$2"; shift 2 ;;
+            --global)         GLOBAL_FLAG=(--global); shift ;;
+            --dry-run|--plan) EXTRA_FLAGS+=(--dry-run); shift ;;
+            -y|--yes)         EXTRA_FLAGS+=(--yes); shift ;;
+            -h|--help)        echo "Uso: devos tracker ${ACTION} [-p <PROJETO>] [--dry-run|--plan] [-y|--yes] [--repo <PATH>] [--global]"; exit 0 ;;
+            *)                echo "Opção desconhecida: $1" >&2; exit 1 ;;
+          esac
+        done
+        APPLY_CMD=(python3 "${DEVOS_LIB}" --devos-home "${DEVOS_HOME}" --repo "${REPO_DIR}" ${GLOBAL_FLAG[@]+"${GLOBAL_FLAG[@]}"} tracker-apply ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"})
+        [[ -n "${PROJ_ARG}" ]] && APPLY_CMD+=(-p "${PROJ_ARG}")
+        "${APPLY_CMD[@]}"
+        ;;
+      issue)
+        REPO_DIR="$(pwd)"
+        ISSUE_ID=""
+        EXTRA_FLAGS=()
+        while [[ $# -gt 0 ]]; do
+          case "$1" in
+            --repo)    REPO_DIR="$(cd "$2" && pwd)"; shift 2 ;;
+            --json)    EXTRA_FLAGS+=(--json); shift ;;
+            -h|--help) echo "Uso: devos tracker issue <ISSUE_ID> [--repo <PATH>] [--json]"; exit 0 ;;
+            -*)        echo "Opção desconhecida: $1" >&2; exit 1 ;;
+            *)
+              if [[ -z "${ISSUE_ID}" ]]; then
+                ISSUE_ID="$1"; shift
+              else
+                echo "Argumento inesperado: $1" >&2; exit 1
+              fi
+              ;;
+          esac
+        done
+        [[ -z "${ISSUE_ID}" ]] && { echo "Uso: devos tracker issue <ISSUE_ID> [--repo <PATH>] [--json]" >&2; exit 1; }
+        load_tracker_env "${REPO_DIR}"
+        python3 "${DEVOS_LIB}" --devos-home "${DEVOS_HOME}" --repo "${REPO_DIR}" tracker-issue "${ISSUE_ID}" ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"}
+        ;;
+      board)
+        run_tracker_board "$@"
+        ;;
+      *)
+        echo "Uso: devos tracker <show|pull|diff|apply|auth|issue|board> [opções]" >&2
+        exit 1
+        ;;
+    esac
+    ;;
+
+  docs)
+    ACTION="${1:-ls}"
+    shift || true
+    case "${ACTION}" in
+      ls)
+        REPO_DIR="$(pwd)"
+        EXTRA_FLAGS=()
+        while [[ $# -gt 0 ]]; do
+          case "$1" in
+            --repo)    REPO_DIR="$(cd "$2" && pwd)"; shift 2 ;;
+            --kind)    EXTRA_FLAGS+=(--kind "$2"); shift 2 ;;
+            --json)    EXTRA_FLAGS+=(--json); shift ;;
+            -h|--help) echo "Uso: devos docs ls [--kind rfc|adr|retro|spec|doc] [--repo <PATH>] [--json]"; exit 0 ;;
+            *)         echo "Opção desconhecida: $1" >&2; exit 1 ;;
+          esac
+        done
+        load_tracker_env "${REPO_DIR}"
+        python3 "${DEVOS_LIB}" --devos-home "${DEVOS_HOME}" --repo "${REPO_DIR}" docs-ls ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"}
+        ;;
+      publish)
+        REPO_DIR="$(pwd)"
+        EXTRA_FLAGS=()
+        while [[ $# -gt 0 ]]; do
+          case "$1" in
+            --repo)    REPO_DIR="$(cd "$2" && pwd)"; shift 2 ;;
+            --title)   EXTRA_FLAGS+=(--title "$2"); shift 2 ;;
+            --kind)    EXTRA_FLAGS+=(--kind "$2"); shift 2 ;;
+            --slug)    EXTRA_FLAGS+=(--slug "$2"); shift 2 ;;
+            --issue)   EXTRA_FLAGS+=(--issue "$2"); shift 2 ;;
+            --file)    EXTRA_FLAGS+=(--file "$2"); shift 2 ;;
+            --content) EXTRA_FLAGS+=(--content "$2"); shift 2 ;;
+            --stdin)   EXTRA_FLAGS+=(--stdin); shift ;;
+            --json)    EXTRA_FLAGS+=(--json); shift ;;
+            -h|--help) echo "Uso: devos docs publish --title \"<T>\" [--kind rfc|adr|retro|spec|doc] [--slug <S>] [--issue <ID>] [--file <P> | --content \"<C>\" | --stdin] [--repo <PATH>] [--json]"; exit 0 ;;
+            *)         echo "Opção desconhecida: $1" >&2; exit 1 ;;
+          esac
+        done
+        load_tracker_env "${REPO_DIR}"
+        python3 "${DEVOS_LIB}" --devos-home "${DEVOS_HOME}" --repo "${REPO_DIR}" docs-publish ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"}
+        ;;
+      read)
+        REPO_DIR="$(pwd)"
+        DOC_REF=""
+        while [[ $# -gt 0 ]]; do
+          case "$1" in
+            --repo)    REPO_DIR="$(cd "$2" && pwd)"; shift 2 ;;
+            -h|--help) echo "Uso: devos docs read <ref> [--repo <PATH>]"; exit 0 ;;
+            -*)        echo "Opção desconhecida: $1" >&2; exit 1 ;;
+            *)
+              if [[ -z "${DOC_REF}" ]]; then
+                DOC_REF="$1"; shift
+              else
+                echo "Argumento inesperado: $1" >&2; exit 1
+              fi
+              ;;
+          esac
+        done
+        [[ -z "${DOC_REF}" ]] && { echo "Uso: devos docs read <ref> [--repo <PATH>]" >&2; exit 1; }
+        load_tracker_env "${REPO_DIR}"
+        python3 "${DEVOS_LIB}" --devos-home "${DEVOS_HOME}" --repo "${REPO_DIR}" docs-read "${DOC_REF}"
+        ;;
+      *)
+        echo "Uso: devos docs <ls|publish|read> [opções]" >&2
+        exit 1
+        ;;
+    esac
+    ;;
+
+  plane)
+    ACTION="${1:-}"
+    shift || true
+    case "${ACTION}" in
       sandbox)
         SB_ACTION="${1:-status}"
         shift || true
@@ -232,73 +433,17 @@ case "${SUBCMD}" in
           down)             docker compose -f "${DEVOS_HOME}/plane/docker-compose.yml" --env-file "${DEVOS_HOME}/plane/.env" down "$@" ;;
           status)           docker compose -f "${DEVOS_HOME}/plane/docker-compose.yml" --env-file "${DEVOS_HOME}/plane/.env" ps "$@" ;;
           logs)             docker compose -f "${DEVOS_HOME}/plane/docker-compose.yml" --env-file "${DEVOS_HOME}/plane/.env" logs -f --tail=100 "$@" ;;
-          provision-agents|sync-agents)
-            "${DEVOS_HOME}/scripts/plane-provision-agents.sh" "$@"
-            ;;
+          provision-agents) "${DEVOS_HOME}/scripts/plane-provision-agents.sh" "$@" ;;
           *)
             echo "Uso: devos plane sandbox <up|down|status|logs|provision-agents>" >&2
             exit 1
             ;;
         esac
         ;;
-      up)             docker compose -f "${DEVOS_HOME}/plane/docker-compose.yml" --env-file "${DEVOS_HOME}/plane/.env" up -d "$@" ;;
-      down)           docker compose -f "${DEVOS_HOME}/plane/docker-compose.yml" --env-file "${DEVOS_HOME}/plane/.env" down "$@" ;;
-      status)         docker compose -f "${DEVOS_HOME}/plane/docker-compose.yml" --env-file "${DEVOS_HOME}/plane/.env" ps "$@" ;;
-      logs)           docker compose -f "${DEVOS_HOME}/plane/docker-compose.yml" --env-file "${DEVOS_HOME}/plane/.env" logs -f --tail=100 "$@" ;;
-      sync-agents)
-        echo "Nota: 'devos plane sync-agents' é o utilitário do sandbox Docker local (plane/); para Plane remoto, use 'devos plane auth set/check'." >&2
-        "${DEVOS_HOME}/scripts/plane-provision-agents.sh" "$@"
-        ;;
-      apply|sync-structure|diff)
-        REPO_DIR="$(pwd)"
-        PROJ_ARG=""
-        GLOBAL_FLAG=()
-        EXTRA_FLAGS=()
-        [[ "${ACTION}" == "diff" ]] && EXTRA_FLAGS+=(--dry-run)
-        while [[ $# -gt 0 ]]; do
-          case "$1" in
-            --repo)       REPO_DIR="$(cd "$2" && pwd)"; shift 2 ;;
-            -p|--project) PROJ_ARG="$2"; shift 2 ;;
-            --global)     GLOBAL_FLAG=(--global); shift ;;
-            --dry-run|--plan) EXTRA_FLAGS+=(--dry-run); shift ;;
-            -y|--yes)     EXTRA_FLAGS+=(--yes); shift ;;
-            *)            echo "Opção desconhecida: $1" >&2; exit 1 ;;
-          esac
-        done
-        APPLY_CMD=(python3 "${DEVOS_LIB}" --devos-home "${DEVOS_HOME}" --repo "${REPO_DIR}" ${GLOBAL_FLAG[@]+"${GLOBAL_FLAG[@]}"} plane-apply ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"})
-        [[ -n "${PROJ_ARG}" ]] && APPLY_CMD+=(-p "${PROJ_ARG}")
-        "${APPLY_CMD[@]}"
-        ;;
-      pull|import)
-        REPO_DIR="$(pwd)"
-        PROJ_ARG=""
-        EXTRA_FLAGS=()
-        while [[ $# -gt 0 ]]; do
-          case "$1" in
-            --repo)       REPO_DIR="$(cd "$2" && pwd)"; shift 2 ;;
-            -p|--project) PROJ_ARG="$2"; shift 2 ;;
-            -y|--yes)     EXTRA_FLAGS+=(--yes); shift ;;
-            *)            echo "Opção desconhecida: $1" >&2; exit 1 ;;
-          esac
-        done
-        PULL_CMD=(python3 "${DEVOS_LIB}" --devos-home "${DEVOS_HOME}" --repo "${REPO_DIR}" plane-pull ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"})
-        [[ -n "${PROJ_ARG}" ]] && PULL_CMD+=(-p "${PROJ_ARG}")
-        "${PULL_CMD[@]}"
-        ;;
-      show)
-        REPO_DIR="$(pwd)"
-        GLOBAL_FLAG=()
-        while [[ $# -gt 0 ]]; do
-          case "$1" in
-            --repo)   REPO_DIR="$(cd "$2" && pwd)"; shift 2 ;;
-            --global) GLOBAL_FLAG=(--global); shift ;;
-            *)        echo "Opção desconhecida: $1" >&2; exit 1 ;;
-          esac
-        done
-        python3 "${DEVOS_LIB}" --devos-home "${DEVOS_HOME}" --repo "${REPO_DIR}" ${GLOBAL_FLAG[@]+"${GLOBAL_FLAG[@]}"} plane-show
-        ;;
       *)
-        echo "Uso: devos plane <auth|sandbox|pull|diff|apply|show|up|down|status|logs|sync-agents>" >&2
+        echo "Erro: 'devos plane ${ACTION}' não existe na v0.2.0 (política zero legado)." >&2
+        echo "Para o tracker e credenciais, use: devos tracker <show|pull|diff|apply|auth>" >&2
+        echo "Para o sandbox Docker local opcional de E2E, use: devos plane sandbox <up|down|status|logs|provision-agents>" >&2
         exit 1
         ;;
     esac
@@ -309,16 +454,18 @@ case "${SUBCMD}" in
     shift || true
     REPO_DIR="$(pwd)"
     GLOBAL_FLAG=()
+    EXTRA_FLAGS=()
     while [[ $# -gt 0 ]]; do
       case "$1" in
         --repo)   REPO_DIR="$(cd "$2" && pwd)"; shift 2 ;;
         --global) GLOBAL_FLAG=(--global); shift ;;
+        --json)   EXTRA_FLAGS+=(--json); shift ;;
         *)        echo "Opção desconhecida: $1" >&2; exit 1 ;;
       esac
     done
     case "${ACTION}" in
       ls)
-        python3 "${DEVOS_LIB}" --devos-home "${DEVOS_HOME}" --repo "${REPO_DIR}" ${GLOBAL_FLAG[@]+"${GLOBAL_FLAG[@]}"} agents-ls
+        python3 "${DEVOS_LIB}" --devos-home "${DEVOS_HOME}" --repo "${REPO_DIR}" ${GLOBAL_FLAG[@]+"${GLOBAL_FLAG[@]}"} agents-ls ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"}
         ;;
       reload)
         if [[ ${#GLOBAL_FLAG[@]} -gt 0 ]]; then
@@ -328,7 +475,7 @@ case "${SUBCMD}" in
         fi
         ;;
       *)
-        echo "Uso: devos agents <ls|reload> [--repo <PATH>] [--global]" >&2
+        echo "Uso: devos agents <ls|reload> [--repo <PATH>] [--global] [--json]" >&2
         exit 1
         ;;
     esac
@@ -339,22 +486,24 @@ case "${SUBCMD}" in
     shift || true
     REPO_DIR="$(pwd)"
     GLOBAL_FLAG=()
+    EXTRA_FLAGS=()
     while [[ $# -gt 0 ]]; do
       case "$1" in
         --repo)   REPO_DIR="$(cd "$2" && pwd)"; shift 2 ;;
         --global) GLOBAL_FLAG=(--global); shift ;;
+        --json)   EXTRA_FLAGS+=(--json); shift ;;
         *)        echo "Opção desconhecida: $1" >&2; exit 1 ;;
       esac
     done
     case "${ACTION}" in
       ls)
-        python3 "${DEVOS_LIB}" --devos-home "${DEVOS_HOME}" --repo "${REPO_DIR}" ${GLOBAL_FLAG[@]+"${GLOBAL_FLAG[@]}"} skills-ls
+        python3 "${DEVOS_LIB}" --devos-home "${DEVOS_HOME}" --repo "${REPO_DIR}" ${GLOBAL_FLAG[@]+"${GLOBAL_FLAG[@]}"} skills-ls ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"}
         ;;
       sync)
         python3 "${DEVOS_LIB}" --devos-home "${DEVOS_HOME}" --repo "${REPO_DIR}" ${GLOBAL_FLAG[@]+"${GLOBAL_FLAG[@]}"} skills-sync
         ;;
       *)
-        echo "Uso: devos skills <ls|sync> [--repo <PATH>] [--global]" >&2
+        echo "Uso: devos skills <ls|sync> [--repo <PATH>] [--global] [--json]" >&2
         exit 1
         ;;
     esac
@@ -365,19 +514,21 @@ case "${SUBCMD}" in
     shift || true
     REPO_DIR="$(pwd)"
     GLOBAL_FLAG=()
+    EXTRA_FLAGS=()
     while [[ $# -gt 0 ]]; do
       case "$1" in
         --repo)   REPO_DIR="$(cd "$2" && pwd)"; shift 2 ;;
         --global) GLOBAL_FLAG=(--global); shift ;;
+        --json)   EXTRA_FLAGS+=(--json); shift ;;
         *)        echo "Opção desconhecida: $1" >&2; exit 1 ;;
       esac
     done
     case "${ACTION}" in
       ls)
-        python3 "${DEVOS_LIB}" --devos-home "${DEVOS_HOME}" --repo "${REPO_DIR}" ${GLOBAL_FLAG[@]+"${GLOBAL_FLAG[@]}"} playbooks-ls
+        python3 "${DEVOS_LIB}" --devos-home "${DEVOS_HOME}" --repo "${REPO_DIR}" ${GLOBAL_FLAG[@]+"${GLOBAL_FLAG[@]}"} playbooks-ls ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"}
         ;;
       *)
-        echo "Uso: devos playbooks ls [--repo <PATH>] [--global]" >&2
+        echo "Uso: devos playbooks ls [--repo <PATH>] [--global] [--json]" >&2
         exit 1
         ;;
     esac
@@ -389,13 +540,13 @@ case "${SUBCMD}" in
     EXTRA_FLAGS=()
     while [[ $# -gt 0 ]]; do
       case "$1" in
-        --repo)                   REPO_DIR="$(cd "$2" && pwd)"; shift 2 ;;
-        --global)                 GLOBAL_FLAG=(--global); shift ;;
-        --no-live)                EXTRA_FLAGS+=(--no-live); shift ;;
-        --json)                   EXTRA_FLAGS+=(--json); shift ;;
-        --sandbox|--check-docker) EXTRA_FLAGS+=(--sandbox); shift ;;
-        -c|--container)           EXTRA_FLAGS+=(-c "$2"); shift 2 ;;
-        *)                        echo "Opção desconhecida: $1" >&2; exit 1 ;;
+        --repo)         REPO_DIR="$(cd "$2" && pwd)"; shift 2 ;;
+        --global)       GLOBAL_FLAG=(--global); shift ;;
+        --no-live)      EXTRA_FLAGS+=(--no-live); shift ;;
+        --json)         EXTRA_FLAGS+=(--json); shift ;;
+        --sandbox)      EXTRA_FLAGS+=(--sandbox); shift ;;
+        -c|--container) EXTRA_FLAGS+=(-c "$2"); shift 2 ;;
+        *)              echo "Opção desconhecida: $1" >&2; exit 1 ;;
       esac
     done
     python3 "${DEVOS_LIB}" --devos-home "${DEVOS_HOME}" --repo "${REPO_DIR}" ${GLOBAL_FLAG[@]+"${GLOBAL_FLAG[@]}"} doctor ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"}
@@ -403,14 +554,16 @@ case "${SUBCMD}" in
 
   ps|ls)
     PREFERRED_RT="auto"
+    OUT_JSON=()
     while [[ $# -gt 0 ]]; do
       case "$1" in
         --runtime) PREFERRED_RT="$2"; shift 2 ;;
+        --json)    OUT_JSON=(--json); shift ;;
         *)         echo "Opção desconhecida: $1" >&2; exit 1 ;;
       esac
     done
     RT="$(resolve_runtime "${PREFERRED_RT}" "$(pwd)")"
-    python3 "${HERDR_RT}" --runtime "${RT}" ps
+    python3 "${HERDR_RT}" --runtime "${RT}" ps ${OUT_JSON[@]+"${OUT_JSON[@]}"}
     ;;
 
   send)
@@ -472,11 +625,11 @@ case "${SUBCMD}" in
     RESOLVED_ROOT="$(read_ctx_key "${REPO_DIR}" "repo_root")"
     [[ -n "${RESOLVED_ROOT}" ]] && REPO_DIR="${RESOLVED_ROOT}"
 
-    load_plane_env "${REPO_DIR}"
+    load_tracker_env "${REPO_DIR}"
     RT="$(resolve_runtime "${PREFERRED_RT}" "${REPO_DIR}")"
     REPO_NAME="$(basename "${REPO_DIR}" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g')"
     TERM_NAME="manager-${REPO_NAME}"
-    PROJECT="$(read_ctx_key "${REPO_DIR}" "plane_project")"
+    PROJECT="$(read_ctx_key "${REPO_DIR}" "tracker_project")"
 
     AGENT_JSON="$(resolve_agent_json "${REPO_DIR}" "by-name" "manager" || true)"
     if [[ -z "${AGENT_JSON}" ]]; then
@@ -510,7 +663,7 @@ print("\t".join([
     ensure_compiled_template "${REPO_DIR}" "${TEMPLATE_PATH}"
 
     PROJECT_HINT=""
-    [[ -n "${PROJECT}" ]] && PROJECT_HINT=" Projeto Plane: '${PROJECT}'."
+    [[ -n "${PROJECT}" ]] && PROJECT_HINT=" Projeto tracker: '${PROJECT}'."
     FB_HINT=""
     [[ "${USE_FALLBACK}" -eq 1 ]] && FB_HINT=" Sessão iniciada em modo FALLBACK."
     START_PROMPT="Sessão de gerenciamento iniciada em ${REPO_DIR}.${PROJECT_HINT}${FB_HINT} Aguarde instruções do Humano."
@@ -573,14 +726,16 @@ print("\t".join([
 
   watch)
     PREFERRED_RT="auto"
+    OUT_JSON=()
     while [[ $# -gt 0 ]]; do
       case "$1" in
         --runtime) PREFERRED_RT="$2"; shift 2 ;;
+        --json)    OUT_JSON=(--json); shift ;;
         *)         echo "Opção desconhecida: $1" >&2; exit 1 ;;
       esac
     done
     RT="$(resolve_runtime "${PREFERRED_RT}" "$(pwd)")"
-    python3 "${HERDR_RT}" --runtime "${RT}" watch
+    python3 "${HERDR_RT}" --runtime "${RT}" watch ${OUT_JSON[@]+"${OUT_JSON[@]}"}
     ;;
 
   check-credits)
@@ -720,7 +875,7 @@ print("\t".join([
 
     ensure_compiled_template "${REPO_DIR}" "${FB_TPL_PATH}"
 
-    PROJECT="$(read_ctx_key "${REPO_DIR}" "plane_project")"
+    PROJECT="$(read_ctx_key "${REPO_DIR}" "tracker_project")"
     PROJECT_HINT=""
     [[ -n "${PROJECT}" ]] && PROJECT_HINT=" do projeto '${PROJECT}'"
 
@@ -744,9 +899,9 @@ print("\t".join([
     if [[ "${ROLE}" == "manager" ]]; then
       TASK_PROMPT="Sessão de gerenciamento reativada em modo FALLBACK em ${TARGET_CWD}.${PROJECT_HINT} O modelo principal ficou sem créditos. Verifique 'devos ps' e 'devos board' para retomar o contexto e aguarde instruções do Humano.${EXTRA_HINT}"
     elif [[ -n "${ISSUE_ID}" ]]; then
-      TASK_PROMPT="Você foi reativado em modo FALLBACK como ${ROLE} no card ${ISSUE_ID}${PROJECT_HINT} porque o modelo principal ficou sem créditos. Diretório de trabalho preservado: ${TARGET_CWD}. Leia o card com 'planecli --no-cache wi show ${ISSUE_ID}' e inspecione 'git status', 'git diff' e 'git log -3' para continuar exatamente de onde o agente anterior parou sem refazer trabalho já concluído. Siga seu protocolo.${REPORT_HINT}${EXTRA_HINT}"
+      TASK_PROMPT="Você foi reativado em modo FALLBACK como ${ROLE} no card ${ISSUE_ID}${PROJECT_HINT} porque o modelo principal ficou sem créditos. Diretório de trabalho preservado: ${TARGET_CWD}. Leia o card com 'devos tracker issue ${ISSUE_ID}' e inspecione 'git status', 'git diff' e 'git log -3' para continuar exatamente de onde o agente anterior parou sem refazer trabalho já concluído. Siga seu protocolo.${REPORT_HINT}${EXTRA_HINT}"
     else
-      TASK_PROMPT="Você foi reativado em modo FALLBACK como ${ROLE}${PROJECT_HINT} porque o modelo principal ficou sem créditos. Diretório de trabalho preservado: ${TARGET_CWD}. Inspecione o estado atual do diretório ('git status', 'git diff', comentários recentes no Plane) para continuar de onde o agente anterior parou. Siga seu protocolo.${REPORT_HINT}${EXTRA_HINT}"
+      TASK_PROMPT="Você foi reativado em modo FALLBACK como ${ROLE}${PROJECT_HINT} porque o modelo principal ficou sem créditos. Diretório de trabalho preservado: ${TARGET_CWD}. Inspecione o estado atual do diretório ('git status', 'git diff', comentários recentes no tracker) para continuar de onde o agente anterior parou. Siga seu protocolo.${REPORT_HINT}${EXTRA_HINT}"
     fi
 
     echo "==> Reativando '${TERM_NAME}' em modo FALLBACK (runtime=${RT}, agente=${ROLE}, template=${FB_TEMPLATE})"
@@ -845,27 +1000,7 @@ print("\t".join([
     ;;
 
   board)
-    REPO_DIR="$(pwd)"
-    PROJECT=""
-    while [[ $# -gt 0 ]]; do
-      case "$1" in
-        --repo) REPO_DIR="$(cd "$2" && pwd)"; shift 2 ;;
-        *)
-          if [[ -z "${PROJECT}" ]]; then
-            PROJECT="$1"; shift
-          else
-            echo "Argumento inesperado: $1" >&2; exit 1
-          fi
-          ;;
-      esac
-    done
-    load_plane_env "${REPO_DIR}"
-    [[ -z "${PROJECT}" ]] && PROJECT="$(read_ctx_key "${REPO_DIR}" "plane_project")"
-    if [[ -n "${PROJECT}" ]]; then
-      planecli --no-cache wi ls -p "${PROJECT}"
-    else
-      planecli --no-cache wi ls
-    fi
+    run_tracker_board "$@"
     ;;
 
   run)
@@ -897,69 +1032,39 @@ print("\t".join([
     RESOLVED_ROOT="$(read_ctx_key "${REPO_DIR}" "repo_root")"
     [[ -n "${RESOLVED_ROOT}" ]] && REPO_DIR="${RESOLVED_ROOT}"
 
-    load_plane_env "${REPO_DIR}"
+    load_tracker_env "${REPO_DIR}"
     RT="$(resolve_runtime "${PREFERRED_RT}" "${REPO_DIR}")"
-    PROJECT="$(read_ctx_key "${REPO_DIR}" "plane_project")"
+    PROJECT="$(read_ctx_key "${REPO_DIR}" "tracker_project")"
     BASE_BRANCH="$(read_ctx_key "${REPO_DIR}" "base_branch")"
     AGENTS_DIR_RESOLVED="$(read_ctx_key "${REPO_DIR}" "agents_dir")"
 
     STATE=""
     TITLE="task"
     LABELS_CSV=""
-    HAVE_PLANE_CARD=0
+    HAVE_TRACKER_CARD=0
 
-    if command -v planecli >/dev/null 2>&1; then
-      if JSON_OUT="$(planecli --no-cache wi show "${ISSUE_ID}" --json 2>/dev/null)" && [[ -n "${JSON_OUT}" ]]; then
-        HAVE_PLANE_CARD=1
-        IFS=$'\x1f' read -r STATE PROJECT_UUID LABELS_CSV < <(python3 -c '
+    if JSON_OUT="$(python3 "${DEVOS_LIB}" --devos-home "${DEVOS_HOME}" --repo "${REPO_DIR}" tracker-issue "${ISSUE_ID}" --json 2>/dev/null)" && [[ -n "${JSON_OUT}" ]]; then
+      HAVE_TRACKER_CARD=1
+      IFS=$'\x1f' read -r STATE PROJECT_FROM_CARD TITLE LABELS_CSV < <(python3 -c '
 import json, sys
 data = json.load(sys.stdin)
-s = data.get("state_detail") or data.get("state_detail_name") or data.get("state_name") or data.get("state") or ""
-if isinstance(s, dict):
-    s = s.get("name", "")
+state = str(data.get("state") or "").strip()
 proj = str(data.get("project") or "").strip()
-raw_labels = data.get("label_details") or data.get("labels_detail") or data.get("labels") or []
-lbls = []
-if isinstance(raw_labels, list):
-    for item in raw_labels:
-        if isinstance(item, dict) and item.get("name"):
-            lbls.append(str(item["name"]).strip())
-        elif isinstance(item, str) and item.strip():
-            lbls.append(item.strip())
-print(f"{str(s).strip()}\x1f{proj}\x1f" + ",".join(lbls))
+title = str(data.get("title") or "task").replace("\n", " ").strip() or "task"
+raw_labels = data.get("labels") or []
+lbls = [str(x).strip() for x in raw_labels if str(x).strip()] if isinstance(raw_labels, list) else []
+print(f"{state}\x1f{proj}\x1f{title}\x1f" + ",".join(lbls))
 ' <<< "${JSON_OUT}")
-        if [[ "${STATE}" =~ ^[0-9a-fA-F-]{36}$ ]]; then
-          STATE_PROJECT="${PROJECT:-${PROJECT_UUID}}"
-          STATES_JSON="$(planecli --no-cache state ls -p "${STATE_PROJECT}" --json 2>/dev/null || echo '[]')"
-          STATE="$(python3 -c '
-import json, sys
-target = sys.argv[1]
-states = json.load(sys.stdin)
-for st in states:
-    if isinstance(st, dict) and st.get("id") == target:
-        print(st.get("name", target))
-        sys.exit(0)
-print(target)
-' "${STATE}" <<< "${STATES_JSON}")"
-        fi
-        TITLE="$(python3 -c '
-import json, sys
-data = json.load(sys.stdin)
-print((data.get("name") or data.get("title") or "task").replace("\n", " ").strip())
-' <<< "${JSON_OUT}")"
-      elif [[ -z "${FORCED_ROLE}" ]]; then
-        echo "Erro: não foi possível consultar o card '${ISSUE_ID}' no Plane." >&2
-        exit 1
-      else
-        echo "Aviso: não foi possível consultar '${ISSUE_ID}' no Plane; prosseguindo com --role ${FORCED_ROLE}." >&2
-      fi
+      [[ -z "${PROJECT}" && -n "${PROJECT_FROM_CARD}" ]] && PROJECT="${PROJECT_FROM_CARD}"
     elif [[ -z "${FORCED_ROLE}" ]]; then
-      echo "Erro: planecli não encontrado. Instale planecli ou use --role <agente>." >&2
+      echo "Erro: não foi possível consultar o card '${ISSUE_ID}' no tracker." >&2
       exit 1
+    else
+      echo "Aviso: não foi possível consultar '${ISSUE_ID}' no tracker; prosseguindo com --role ${FORCED_ROLE}." >&2
     fi
 
     # Gates humanos e estados finais (Done/Cancelled/Blocked/labels doc|retro) aplicados inclusive com --role
-    if [[ "${HAVE_PLANE_CARD}" -eq 1 && "${FORCE_GATE}" -eq 0 ]]; then
+    if [[ "${HAVE_TRACKER_CARD}" -eq 1 && "${FORCE_GATE}" -eq 0 ]]; then
       if GATE_MSG="$(python3 "${DEVOS_LIB}" --devos-home "${DEVOS_HOME}" --repo "${REPO_DIR}" check-gate "${STATE}" --labels "${LABELS_CSV}")"; then
         if [[ -n "${FORCED_ROLE}" ]]; then
           echo "${ISSUE_ID}: ${GATE_MSG}" >&2
@@ -1037,9 +1142,9 @@ print("\x1f".join([
     [[ -n "${REPORT_TARGET}" ]] && REPORT_HINT=" Ao concluir ou travar, reporte com: devos send ${REPORT_TARGET} \"[${ROLE^^}] ${ISSUE_ID} -> <ESTADO>: <resumo>\"."
 
     if [[ "${USE_FALLBACK}" -eq 1 ]]; then
-      TASK_PROMPT="Atue em modo FALLBACK como ${ROLE} no card ${ISSUE_ID}${PROJECT_HINT} no Plane (o modelo principal ficou sem créditos ou foi solicitado fallback). Diretório de trabalho: ${TARGET_CWD}. Leia o card com 'planecli --no-cache wi show ${ISSUE_ID}' e verifique 'git status'/'git diff' para continuar de onde parou sem refazer trabalho já concluído. Siga seu protocolo.${REPORT_HINT}"
+      TASK_PROMPT="Atue em modo FALLBACK como ${ROLE} no card ${ISSUE_ID}${PROJECT_HINT} no tracker (o modelo principal ficou sem créditos ou foi solicitado fallback). Diretório de trabalho: ${TARGET_CWD}. Leia o card com 'devos tracker issue ${ISSUE_ID}' e verifique 'git status'/'git diff' para continuar de onde parou sem refazer trabalho já concluído. Siga seu protocolo.${REPORT_HINT}"
     else
-      TASK_PROMPT="Atue como ${ROLE} no card ${ISSUE_ID}${PROJECT_HINT} no Plane. Diretório de trabalho: ${TARGET_CWD}. Leia o card com 'planecli --no-cache wi show ${ISSUE_ID}' e siga seu protocolo.${REPORT_HINT}"
+      TASK_PROMPT="Atue como ${ROLE} no card ${ISSUE_ID}${PROJECT_HINT} no tracker. Diretório de trabalho: ${TARGET_CWD}. Leia o card com 'devos tracker issue ${ISSUE_ID}' e siga seu protocolo.${REPORT_HINT}"
     fi
 
     echo "==> Card: ${ISSUE_ID} | Estado: ${STATE:-forçado} | Agente: ${ROLE} (template=${TEMPLATE}, workspace=${WS_MODE}, runtime=${RT})"
