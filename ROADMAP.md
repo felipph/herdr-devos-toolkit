@@ -16,6 +16,20 @@
 
 ## Onde Estamos (Entregue)
 
+### `v0.1.0` — Plane 100% Remoto (API-first) & Multi-Workspace (2026-12-26)
+*Veja o detalhamento completo de mudanças em [CHANGELOG.md](CHANGELOG.md).*
+
+- **Configuração de instância e workspace do Plane por projeto:**
+  - Suporte nativo a `plane.base_url`, `plane.workspace` e `plane.project` em `.devos/config.toml` e via `devos init --base-url --workspace`.
+  - Novo comando `devos_lib.py plane-env --shell` consumido automaticamente por `devos-agent-exec` (`scripts/run-agent.sh`), `devos run` e `devos board`, propagando `PLANE_BASE_URL`, `PLANE_WORKSPACE` e `PLANE_API_KEY` do projeto atual.
+- **Gestão declarativa de credenciais para Plane remoto (`devos plane auth`):**
+  - Subcomandos `devos plane auth <set|status|check|remove>` com isolamento por instância/workspace (`secrets/plane-tokens/instances/<instance_key>/`), suporte a token padrão (`--default`), leitura segura via `--token-stdin` e validação ao vivo (`--check`).
+- **Remoção de acoplamento Docker e isolamento do sandbox E2E:**
+  - `devos init`, `devos doctor` e `devos plane pull | diff | apply` operam 100% via API HTTP/`planecli` para qualquer Plane remoto (Cloud ou self-hosted).
+  - Ambiente Docker local isolado em `devos plane sandbox <up|down|status|logs|provision-agents>` (mantendo aliases retrocompatíveis `up|down|status|logs|sync-agents`) e checagem Docker opcional via `devos doctor --sandbox` (`--check-docker`).
+
+---
+
 ### `v0.0.1` — Base Multi-Agente, Arquitetura por Projeto (`.devos/`) e Consolidação (2026-12-20)
 *Veja o detalhamento completo de mudanças em [CHANGELOG.md](CHANGELOG.md).*
 
@@ -48,21 +62,7 @@
 
 ## Para Onde Vamos
 
-### Fase 1 — Plane 100% Remoto (API-first) & Multi-Workspace (`v0.1.0` · Prioridade Imediata)
-*Objetivo: eliminar qualquer acoplamento ao container Docker local no fluxo normal — todo comando deve funcionar nativamente contra qualquer Plane remoto (Cloud ou self-hosted em outro servidor), mantendo `plane/` apenas como sandbox de testes E2E.*
-
-- [ ] **Configuração de instância e workspace do Plane por projeto:**
-  - Suportar `plane.base_url`, `plane.workspace` e `plane.project` em `.devos/config.toml`, propagando automaticamente `PLANE_BASE_URL` / `PLANE_WORKSPACE` / `PLANE_API_KEY` para `planecli` e para todos os agentes via `devos-agent-exec`.
-- [ ] **Gestão de credenciais/tokens para Plane remoto (sem depender de `docker exec`):**
-  - Isolar tokens por `(workspace/instância, agente)` e oferecer comando declarativo para configurar/validar tokens de agentes já existentes no Plane remoto (ou fallback controlado para 1 token de serviço/usuário quando o time não criar contas separadas por agente).
-  - Isolar o provisionamento via `docker exec` exclusivamente como utilitário de sandbox/E2E local (`plane/`).
-- [ ] **Remoção de acoplamento Docker em `devos_lib.py` e `devos doctor`:**
-  - Garantir que `devos plane pull | diff | apply`, `devos init` e `devos doctor` operem 100% via API HTTP/`planecli`, relatando claramente quais campos (ex.: features/estimates) a API pública do Plane suporta sem exigir `plane-api-1` local.
-  - Em `devos doctor`, checar saúde do Plane via API remota (e só checar Docker se o usuário pedir explicitamente para o ambiente E2E local).
-
----
-
-### Fase 2 — Gates Determinísticos & Qualidade de Processo (`v0.2.0` · Próximo Ciclo)
+### Fase 2 — Gates Determinísticos & Qualidade de Processo (`v0.2.0` · Prioridade Imediata)
 *Objetivo: transformar em código as lições recorrentes observadas nas retrospectivas das Sprints 2 e 3.*
 
 - [ ] **Gates de entrada configuráveis em `.devos/plane.yaml`:**

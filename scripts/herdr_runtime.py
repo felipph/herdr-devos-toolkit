@@ -605,14 +605,18 @@ def cmd_check_credits(args: argparse.Namespace) -> int:
     return 42 if payload["credit_exhausted"] else 0
 
 
-def _get_issue_state(issue_id: str) -> str:
+def _get_issue_state(issue_id: str, repo_dir: str = "") -> str:
     if not issue_id:
         return ""
+    devos_home = Path(os.environ.get("DEVOS_HOME") or Path(__file__).resolve().parent.parent)
+    ctx = devos_lib.resolve_project_context(devos_home, repo_dir or os.getcwd())
+    plane_env = devos_lib.build_planecli_env(ctx)
     r = subprocess.run(
         ["planecli", "--no-cache", "wi", "show", issue_id, "--no-comments", "--json"],
         capture_output=True,
         text=True,
         check=False,
+        env=plane_env,
     )
     if r.returncode != 0:
         return ""
@@ -633,7 +637,17 @@ def cmd_wait(args: argparse.Namespace) -> int:
     deadline = time.time() + timeout
     idle_hits = 0
     credit_hits = 0
-    initial_state = _get_issue_state(watch_issue) if watch_issue else ""
+    repo_dir = os.getcwd()
+    if watch_issue and rt == "herdr":
+        _, entry0, pane0 = _resolve_herdr_target(target)
+        repo_dir = str(
+            (entry0 or {}).get("repo")
+            or (pane0 or {}).get("foreground_cwd")
+            or (pane0 or {}).get("cwd")
+            or (entry0 or {}).get("cwd")
+            or repo_dir
+        )
+    initial_state = _get_issue_state(watch_issue, repo_dir=repo_dir) if watch_issue else ""
     last_plane_check = time.time()
 
     def try_auto_fallback(is_fb: bool, reason: str) -> bool:
@@ -662,6 +676,13 @@ def cmd_wait(args: argparse.Namespace) -> int:
             ).stdout
             state = "live"
             status = ag_status
+            repo_dir = str(
+                (entry or {}).get("repo")
+                or (pane_info or {}).get("foreground_cwd")
+                or (pane_info or {}).get("cwd")
+                or (entry or {}).get("cwd")
+                or repo_dir
+            )
         else:
             res = subprocess.run(["hc", "get", target, "--json"], capture_output=True, text=True, check=False)
             if res.returncode != 0:
@@ -672,6 +693,12 @@ def cmd_wait(args: argparse.Namespace) -> int:
             status = str(info.get("status") or "").lower()
             labels = info.get("labels") or {}
             is_fb = str(labels.get("devos_fallback") or "0") == "1"
+            repo_dir = str(
+                labels.get("devos_repo")
+                or (info.get("foreground") or {}).get("cwd")
+                or info.get("cwd")
+                or repo_dir
+            )
             scr = subprocess.run(["hc", "read", target, "--lines", "40"], capture_output=True, text=True, check=False).stdout
 
         clean_scr = ANSI_RE.sub("", scr or "")
@@ -679,7 +706,7 @@ def cmd_wait(args: argparse.Namespace) -> int:
 
         if watch_issue and initial_state and (time.time() - last_plane_check) >= 15:
             last_plane_check = time.time()
-            cur_state = _get_issue_state(watch_issue)
+            cur_state = _get_issue_state(watch_issue, repo_dir=repo_dir)
             if cur_state and cur_state != initial_state:
                 print(f"{target}: card {watch_issue} mudou de estado no Plane")
                 return 0
@@ -721,7 +748,7 @@ def cmd_wait(args: argparse.Namespace) -> int:
             idle_hits += 1
             if idle_hits >= 2:
                 if watch_issue and initial_state:
-                    cur_state = _get_issue_state(watch_issue)
+                    cur_state = _get_issue_state(watch_issue, repo_dir=repo_dir)
                     if cur_state and cur_state != initial_state:
                         print(f"{target}: card {watch_issue} mudou de estado no Plane")
                         return 0

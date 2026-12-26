@@ -76,11 +76,13 @@ Quando um agente fica sem créditos / atinge limite de uso / cota (`out of credi
 Quer adicionar, por exemplo, um `dev-mobile` ou `data-engineer` **apenas no projeto atual**?
 
 1. Crie `.devos/agents/dev-mobile.yaml` copiando `.devos/agents/dev-frontend.yaml` e ajustando `name`, `description`, `plane.user` e `prompt`.
-2. Recarregue os templates e provisione o usuário dele no Plane:
+2. Recarregue os templates e configure/valide o token dele no Plane:
    ```bash
    devos agents reload
-   devos plane sync-agents
+   printf '%s\n' "$MOBILE_TOKEN" | devos plane auth set dev-mobile --email dev-mobile@sua-org.com --token-stdin --check
+   devos plane auth check
    ```
+   *(Se estiver rodando apenas o sandbox Docker local em `plane/`, você pode usar `devos plane sandbox provision-agents`.)*
 3. Ele já aparece em `devos agents ls` e possui usuário + token próprios no projeto!
    *(Para tornar o especialista padrão em todos os futuros projetos, crie também em `agents/dev-mobile.yaml` no repositório do toolkit e rode `devos agents reload --global`.)*
 
@@ -123,6 +125,29 @@ Para adicionar uma nova stack no projeto (ex.: Python/FastAPI, Go, React/Next.js
   devos skills sync     # sincroniza symlinks em .agents/skills/
   ```
 
+### 4.1. Múltiplos Workspaces / Plane Remoto por Projeto
+
+Você pode apontar cada repositório para uma instância ou workspace diferente no Plane remoto sem precisar reconfigurar `~/.plane_api` toda hora:
+
+```toml
+# .devos/config.toml
+[plane]
+base_url = "https://api.plane.so"   # ou https://plane.outra-org.com
+workspace = "cliente-x"
+project = "APP"
+```
+
+- **Tokens isolados por instância e workspace:** os tokens gravados por `devos plane auth set` ficam em `secrets/plane-tokens/instances/<instance_key>/by-email/` (e `default.token` quando configurado com `--default`).
+- **Fallback `--default`:** se o time não criar contas separadas por agente no Plane remoto, cadastre um único token padrão (`devos plane auth set --default --token-stdin --check`) — agentes sem token individual usam automaticamente o token `--default` daquela instância/workspace.
+- **Injeção automática em runtime:** `devos-agent-exec`, `devos run` e `devos board` exportam automaticamente `PLANE_BASE_URL`, `PLANE_WORKSPACE` e `PLANE_API_KEY` resolvidos para o projeto atual.
+- **Gestão e verificação:**
+  ```bash
+  devos plane auth set <agente> --email <email> --token-stdin --check
+  devos plane auth status --json
+  devos plane auth check
+  devos plane auth remove <agente>   # ou --default
+  ```
+
 ---
 
 ## 5. Lições de Campo & Troubleshooting (O que aprendemos na prática)
@@ -154,7 +179,8 @@ Para adicionar uma nova stack no projeto (ex.: Python/FastAPI, Go, React/Next.js
 
 ### 5.6. Checando a saúde geral do ambiente em 1 comando
 ```bash
-devos doctor                # diagnóstico unificado (ferramentas, .devos/, triggers, tokens, skills, Plane)
+devos doctor                # diagnóstico unificado (ferramentas, .devos/, triggers, tokens, skills, Plane remoto)
+devos doctor --sandbox      # inclui verificação do sandbox Docker local (plane/)
 devos runtime               # runtime detectado (herdr TUI ou hc) e contexto do projeto
 devos ps                    # algum agente/pane órfão sobrando?
 ```
