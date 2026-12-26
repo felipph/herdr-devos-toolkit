@@ -6,7 +6,32 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e es
 
 ## [Unreleased]
 
-- Próximas entregas planejadas no [ROADMAP.md](ROADMAP.md) (Fase 1 / `v0.1.0`: Plane 100% remoto API-first e multi-workspace por projeto, removendo acoplamento ao Docker local).
+- Próximas entregas planejadas no [ROADMAP.md](ROADMAP.md) (Fase 2 / `v0.2.0`: Gates Determinísticos & Qualidade de Processo — `devos verify`, `devos merge`, gates configuráveis de entrada e isolamento de portas entre worktrees).
+
+---
+
+## [0.1.0] - 2026-12-26
+
+Fase 1 concluída: **Plane 100% Remoto (API-first) & Multi-Workspace**, removendo o acoplamento ao container Docker local no fluxo padrão e isolando tokens/configurações por instância e workspace.
+
+### Adicionado
+- **Configuração multi-workspace/instância por projeto:**
+  - Suporte a `plane.base_url` e `plane.workspace` em `.devos/config.toml` e flags `--base-url <URL>` e `--workspace <SLUG>` no `devos init` (`scripts/devos-init.sh`).
+  - Subcomando `plane-env --shell` em `devos_lib.py` e helper `load_plane_env` em `scripts/devos`, propagando automaticamente `PLANE_BASE_URL`, `PLANE_WORKSPACE` e `PLANE_API_KEY` do projeto em `devos-agent-exec` (`scripts/run-agent.sh`), `devos board` e `devos run`.
+- **Gestão declarativa de credenciais para Plane remoto (`devos plane auth`):**
+  - Novos subcomandos `devos plane auth set`, `status`, `check` e `remove` (`rm`) com isolamento por instância/workspace em `secrets/plane-tokens/instances/<instance_key>/`.
+  - Suporte a token padrão compartilhado (`--default`), leitura segura via `--token-stdin` e validação ao vivo contra a API (`--check`).
+- **Isolamento do sandbox Docker E2E:**
+  - Novo grupo `devos plane sandbox <up|down|status|logs|provision-agents>` para o ambiente local opcional em `plane/`.
+  - Flag `--sandbox` (e alias `--check-docker`) em `devos doctor` para inspecionar o container Docker local apenas quando solicitado.
+
+### Alterado
+- **`devos doctor`, `devos init` e `devos plane` 100% API-first:** operação nativa contra Plane Cloud (`https://api.plane.so`) ou instâncias self-hosted remotas via API/`planecli`, sem depender do container Docker local.
+- **Retrocompatibilidade do sandbox local:** `devos plane up | down | status | logs | sync-agents` mantidos como aliases retrocompatíveis (com aviso em `sync-agents` indicando `devos plane auth set/check` para Plane remoto); `scripts/plane-provision-agents.sh` agora grava tokens também no caminho com escopo de instância (`secrets/plane-tokens/instances/<instance_key>/by-email/`).
+- **Documentação atualizada:** `README.md`, `docs/01-primeiros-passos.md`, `docs/03-modelos-agentes-e-troubleshoot.md` e `ROADMAP.md` atualizados para o fluxo API-first remoto como padrão e Docker local como apêndice/sandbox opcional de E2E.
+
+### Corrigido
+- **Compatibilidade com Bash 3.2 (macOS) + `set -u`:** substituídas expansões diretas de arrays potencialmente vazios (`"${ARR[@]}"`) por `${ARR[@]+"${ARR[@]}"}` em `scripts/devos` e `scripts/devos-init.sh`.
 
 ---
 

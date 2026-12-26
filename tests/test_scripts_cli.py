@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import stat
 import subprocess
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -282,6 +284,198 @@ class ScriptsCliTestCase(unittest.TestCase):
         )
         self.assertEqual(r_pb.returncode, 0, r_pb.stderr)
         self.assertIn("angular", r_pb.stdout)
+
+    def test_devos_init_base_url_workspace_and_run_agent_propagates_plane_env(self) -> None:
+        proj = self.tmp / "remote-cli-app"
+        _init_git_repo(proj)
+
+        ws = f"ws-remote-{os.getpid()}"
+        instance_key = f"api.plane.so__{ws}"
+        instance_dir = REPO_ROOT / "secrets" / "plane-tokens" / "instances" / instance_key
+
+        clean_env = dict(self.base_env)
+        for k in (
+            "DEVOS_PLANE_BASE_URL",
+            "DEVOS_PLANE_WORKSPACE",
+            "PLANE_BASE_URL",
+            "PLANE_WORKSPACE",
+            "PLANE_API_KEY",
+        ):
+            clean_env.pop(k, None)
+
+        _make_executable(
+            self.fake_bin / "planecli",
+            "#!/usr/bin/env bash\n"
+            'printf "PLANE_BASE_URL=%s\\nPLANE_WORKSPACE=%s\\nPLANE_API_KEY=%s\\n" '
+            '"${PLANE_BASE_URL:-}" "${PLANE_WORKSPACE:-}" "${PLANE_API_KEY:-}"\n'
+            'exit "${FAKE_PLANECLI_RC:-0}"\n',
+        )
+
+        try:
+            r_init = subprocess.run(
+                [
+                    str(DEVOS),
+                    "init",
+                    "-p",
+                    "REM",
+                    "--base-url",
+                    "https://api.plane.so",
+                    "--workspace",
+                    ws,
+                    "--repo",
+                    str(proj),
+                    "--use-default-plane",
+                ],
+                cwd=proj,
+                env=clean_env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_init.returncode, 0, r_init.stderr)
+
+            with (proj / ".devos" / "config.toml").open("rb") as f:
+                cfg = tomllib.load(f)
+            self.assertEqual(cfg["plane"]["base_url"], "https://api.plane.so")
+            self.assertEqual(cfg["plane"]["workspace"], ws)
+
+            r_set = subprocess.run(
+                [
+                    str(DEVOS),
+                    "plane",
+                    "auth",
+                    "set",
+                    "--default",
+                    "--token",
+                    "tok-remote-123",
+                    "--repo",
+                    str(proj),
+                ],
+                cwd=proj,
+                env=clean_env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_set.returncode, 0, r_set.stderr)
+
+            r_status = subprocess.run(
+                [str(DEVOS), "plane", "auth", "status", "--repo", str(proj), "--json"],
+                cwd=proj,
+                env=clean_env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_status.returncode, 0, r_status.stderr)
+            status_payload = json.loads(r_status.stdout)
+            self.assertEqual(status_payload["instance_key"], instance_key)
+            self.assertTrue(status_payload["default_token"]["scoped_exists"])
+
+            r_run_agent = subprocess.run(
+                [
+                    str(RUN_AGENT),
+                    "dev",
+                    "--ws-mode",
+                    "repo",
+                    "--",
+                    "bash",
+                    "-c",
+                    'printf "%s|%s|%s\\n" "${PLANE_BASE_URL:-}" "${PLANE_WORKSPACE:-}" "${PLANE_API_KEY:-}"',
+                    "_",
+                ],
+                cwd=proj,
+                env=clean_env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_run_agent.returncode, 0, r_run_agent.stderr)
+            self.assertEqual(
+                r_run_agent.stdout.strip(),
+                f"https://api.plane.so|{ws}|tok-remote-123",
+            )
+
+            r_board = subprocess.run(
+                [str(DEVOS), "board", "--repo", str(proj)],
+                cwd=proj,
+                env=clean_env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_board.returncode, 0, r_board.stderr)
+            self.assertIn("PLANE_BASE_URL=https://api.plane.so", r_board.stdout)
+            self.assertIn(f"PLANE_WORKSPACE={ws}", r_board.stdout)
+            self.assertIn("PLANE_API_KEY=tok-remote-123", r_board.stdout)
+
+            r_check_ok = subprocess.run(
+                [str(DEVOS), "plane", "auth", "check", "--repo", str(proj)],
+                cwd=proj,
+                env=clean_env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_check_ok.returncode, 0, r_check_ok.stderr)
+
+            r_check_fail = subprocess.run(
+                [str(DEVOS), "plane", "auth", "check", "--repo", str(proj)],
+                cwd=proj,
+                env={**clean_env, "FAKE_PLANECLI_RC": "1"},
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_check_fail.returncode, 1)
+        finally:
+            if (proj / ".devos").is_dir():
+                subprocess.run(
+                    [str(DEVOS), "plane", "auth", "remove", "--default", "--repo", str(proj)],
+                    cwd=proj,
+                    env=clean_env,
+                    capture_output=True,
+                    text=True,
+                )
+            shutil.rmtree(instance_dir, ignore_errors=True)
+            for parent in (
+                REPO_ROOT / "secrets" / "plane-tokens" / "instances",
+                REPO_ROOT / "secrets" / "plane-tokens",
+                REPO_ROOT / "secrets",
+            ):
+                try:
+                    parent.rmdir()
+                except OSError:
+                    pass
+
+    def test_devos_doctor_cli_no_docker_by_default_and_sandbox_flag(self) -> None:
+        proj = self.tmp / "doctor-sandbox-app"
+        _init_git_repo(proj)
+
+        r_init = subprocess.run(
+            [str(DEVOS), "init", "-p", "DOCSB", "--repo", str(proj), "--use-default-plane"],
+            cwd=proj,
+            env=self.base_env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r_init.returncode, 0, r_init.stderr)
+
+        r_default = subprocess.run(
+            [str(DEVOS), "doctor", "--repo", str(proj), "--no-live", "--json"],
+            cwd=proj,
+            env=self.base_env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r_default.returncode, 0, r_default.stderr)
+        default_checks = {c["check"] for c in json.loads(r_default.stdout)["checks"]}
+        self.assertNotIn("tool:docker", default_checks)
+        self.assertNotIn("live:plane-docker", default_checks)
+
+        r_sandbox = subprocess.run(
+            [str(DEVOS), "doctor", "--repo", str(proj), "--no-live", "--sandbox", "--json"],
+            cwd=proj,
+            env=self.base_env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r_sandbox.returncode, 0, r_sandbox.stderr)
+        sandbox_checks = {c["check"] for c in json.loads(r_sandbox.stdout)["checks"]}
+        self.assertIn("tool:docker", sandbox_checks)
 
 
 if __name__ == "__main__":

@@ -58,27 +58,35 @@ elif [[ "${AGENT_NAME}" == *-fallback ]]; then
   IS_FALLBACK=1
 fi
 
-TOKENS_DIR="${DEVOS_HOME}/secrets/plane-tokens"
-TOKEN_FILE=""
-if [[ -n "${PLANE_EMAIL}" ]]; then
-  EMAIL_KEY="$(printf '%s' "${PLANE_EMAIL}" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9._-]+/_/g; s/^_+|_+$//g')"
-  if [[ -f "${TOKENS_DIR}/by-email/${EMAIL_KEY}.token" ]]; then
-    TOKEN_FILE="${TOKENS_DIR}/by-email/${EMAIL_KEY}.token"
-  fi
-fi
-if [[ -z "${TOKEN_FILE}" && -f "${TOKENS_DIR}/${BASE_AGENT}.token" ]]; then
-  TOKEN_FILE="${TOKENS_DIR}/${BASE_AGENT}.token"
-fi
-
 export DEVOS_AGENT_NAME="${AGENT_NAME}"
 export DEVOS_BASE_AGENT="${BASE_AGENT}"
 export DEVOS_IS_FALLBACK="${IS_FALLBACK}"
 export DEVOS_AGENT_CLI="${1:+$(basename "$1")}"
 
-if [[ -n "${TOKEN_FILE}" && -f "${TOKEN_FILE}" ]]; then
-  PLANE_API_KEY="$(tr -d '\r\n' < "${TOKEN_FILE}")"
-  export PLANE_API_KEY
+if PLANE_ENV_SHELL="$(python3 "${DEVOS_HOME}/scripts/devos_lib.py" --devos-home "${DEVOS_HOME}" --repo "$(pwd)" plane-env --agent "${AGENT_NAME}" --base-agent "${BASE_AGENT}" --plane-email "${PLANE_EMAIL}" --shell 2>/dev/null)"; then
+  eval "${PLANE_ENV_SHELL}"
+else
+  # Fallback resiliente caso devos_lib.py falhe: busca direta em secrets/plane-tokens/
+  TOKENS_DIR="${DEVOS_HOME}/secrets/plane-tokens"
+  TOKEN_FILE=""
+  if [[ -n "${PLANE_EMAIL}" ]]; then
+    EMAIL_KEY="$(printf '%s' "${PLANE_EMAIL}" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9._-]+/_/g; s/^_+|_+$//g')"
+    if [[ -f "${TOKENS_DIR}/by-email/${EMAIL_KEY}.token" ]]; then
+      TOKEN_FILE="${TOKENS_DIR}/by-email/${EMAIL_KEY}.token"
+    fi
+  fi
+  if [[ -z "${TOKEN_FILE}" && -f "${TOKENS_DIR}/${BASE_AGENT}.token" ]]; then
+    TOKEN_FILE="${TOKENS_DIR}/${BASE_AGENT}.token"
+  fi
+  if [[ -n "${TOKEN_FILE}" && -f "${TOKEN_FILE}" ]]; then
+    PLANE_API_KEY="$(tr -d '\r\n' < "${TOKEN_FILE}")"
+    export PLANE_API_KEY
+  fi
 fi
+
+[[ -n "${PLANE_BASE_URL:-}" ]] && export PLANE_BASE_URL
+[[ -n "${PLANE_WORKSPACE:-}" ]] && export PLANE_WORKSPACE
+[[ -n "${PLANE_API_KEY:-}" ]] && export PLANE_API_KEY
 
 # 3. Resolução de modelo em runtime: DEVOS_MODEL > .devos/config.toml (ou .devos.toml) > YAML default
 RESOLVED_MODEL="${DEVOS_MODEL:-}"

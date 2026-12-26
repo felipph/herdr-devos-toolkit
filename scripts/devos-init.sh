@@ -11,6 +11,8 @@ DEVOS_HOME="$(cd -P "$(dirname "$SOURCE")/.." && pwd)"
 
 PROJECT=""
 BASE_BRANCH=""
+PLANE_BASE_URL_ARG=""
+PLANE_WORKSPACE_ARG=""
 TEST_CMD=""
 LINT_CMD=""
 BUILD_CMD=""
@@ -29,6 +31,8 @@ while [[ $# -gt 0 ]]; do
     -p|--project) PROJECT="$2"; shift 2 ;;
     --repo) REPO_DIR="$(cd "$2" && pwd)"; shift 2 ;;
     --base-branch) BASE_BRANCH="$2"; shift 2 ;;
+    --base-url) PLANE_BASE_URL_ARG="$2"; shift 2 ;;
+    --workspace) PLANE_WORKSPACE_ARG="$2"; shift 2 ;;
     --test-cmd) TEST_CMD="$2"; HAS_TEST_CMD=1; shift 2 ;;
     --lint-cmd) LINT_CMD="$2"; HAS_LINT_CMD=1; shift 2 ;;
     --build-cmd) BUILD_CMD="$2"; HAS_BUILD_CMD=1; shift 2 ;;
@@ -54,6 +58,8 @@ Opções:
   -p, --project <NOME>     Nome/ID do projeto no Plane (opcional se já existir .devos.toml ou .devos/config.toml)
   --repo <PATH>            Caminho do repositório alvo (padrão: diretório atual)
   --base-branch <BRANCH>   Branch base para worktrees (padrão: detectado do git ou main)
+  --base-url <URL>         URL base da instância do Plane (ex: https://api.plane.so)
+  --workspace <SLUG>       Slug do workspace no Plane para este projeto
   --test-cmd <CMD>         Comando de testes do projeto
   --lint-cmd <CMD>         Comando de lint/typecheck do projeto
   --build-cmd <CMD>        Comando de build do projeto
@@ -81,10 +87,12 @@ INIT_ARGS=(
 
 [[ -n "${PROJECT}" ]] && INIT_ARGS+=(-p "${PROJECT}")
 [[ -n "${BASE_BRANCH}" ]] && INIT_ARGS+=(--base-branch "${BASE_BRANCH}")
+[[ -n "${PLANE_BASE_URL_ARG}" ]] && INIT_ARGS+=(--base-url "${PLANE_BASE_URL_ARG}")
+[[ -n "${PLANE_WORKSPACE_ARG}" ]] && INIT_ARGS+=(--workspace "${PLANE_WORKSPACE_ARG}")
 [[ "${HAS_TEST_CMD}" -eq 1 ]] && INIT_ARGS+=(--test-cmd "${TEST_CMD}")
 [[ "${HAS_LINT_CMD}" -eq 1 ]] && INIT_ARGS+=(--lint-cmd "${LINT_CMD}")
 [[ "${HAS_BUILD_CMD}" -eq 1 ]] && INIT_ARGS+=(--build-cmd "${BUILD_CMD}")
-for pb in "${PLAYBOOKS[@]}"; do
+for pb in ${PLAYBOOKS[@]+"${PLAYBOOKS[@]}"}; do
   INIT_ARGS+=(--playbook "${pb}")
 done
 [[ "${USE_DEFAULT_PLANE}" -eq 1 ]] && INIT_ARGS+=(--use-default-plane)

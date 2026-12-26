@@ -7,10 +7,11 @@ Este guia mostra como preparar o ambiente uma única vez e conectar qualquer rep
 ## 1. Pré-requisitos da máquina
 
 Você precisa ter instalados:
-- **`hc`** (`herdr-core`) e **`herdr`**
-- **`docker`** (com `docker compose`)
+- **`hc`** (`herdr-core`) e/ou **`herdr`** (TUI)
 - **`python3`** (com `PyYAML`)
+- **`planecli`** (cliente CLI para o Plane remoto)
 - Pelo menos um CLI de agente instalado (ex: `cursor-agent`, `opencode`, `kiro-cli`, `claude`, `codex`)
+- **`docker`** *(opcional)*: necessário apenas se você quiser subir o sandbox Plane local (`plane/`) para testes E2E.
 
 ---
 
@@ -30,43 +31,46 @@ devos agents ls --global
 
 ---
 
-## 3. Subir o Plane local e configurar o `planecli`
+## 3. Conectar ao Plane remoto e configurar credenciais
 
-### 3.1. Gerar `.env` (apenas na primeira vez em uma máquina nova)
-```bash
-cd /home/felipph/Projects/herdr-dev-os/plane
-cp .env.example .env
-sed -i "s|^SECRET_KEY=.*|SECRET_KEY=$(openssl rand -hex 32)|" .env
-sed -i "s|^LIVE_SERVER_SECRET_KEY=.*|LIVE_SERVER_SECRET_KEY=$(openssl rand -hex 32)|" .env
-sed -i "s|^AWS_ACCESS_KEY_ID=.*|AWS_ACCESS_KEY_ID=plane$(openssl rand -hex 8)|" .env
-sed -i "s|^AWS_SECRET_ACCESS_KEY=.*|AWS_SECRET_ACCESS_KEY=$(openssl rand -hex 24)|" .env
-```
+O `herdr-dev-os` opera **100% API-first** contra qualquer instância do Plane — seja **Plane Cloud (`https://api.plane.so`)** ou uma instância **self-hosted remota** (ex.: `https://plane.sua-empresa.com`).
 
-### 3.2. Subir o Plane
-```bash
-devos plane up
-devos plane status
-```
+### 3.1. Gerar Personal Access Token e configurar o `planecli`
+1. Acesse sua instância do Plane (Cloud ou self-hosted) e crie/abra seu workspace (ex.: `minha-org`).
+2. Vá em **Profile Settings → Personal Access Tokens** e gere um token.
+3. Salve a configuração padrão no `planecli`:
 
-> **Dica de primeiro boot:** na primeira subida, o container `plane-migrator-1` leva ~1–2 minutos aplicando as migrations iniciais do Django. Você pode acompanhar com `docker wait plane-migrator-1` antes de abrir `http://localhost:8080`.
-
-### 3.3. Criar conta, workspace e token no Plane
-1. Acesse **`http://localhost:8080`**.
-2. Crie sua conta admin e um workspace (ex: `ia-factory`).
-3. Vá em **Profile Settings → Personal Access Tokens** e gere um token.
-
-### 3.4. Configurar o `planecli`
 ```bash
 planecli configure
-# Base URL:  http://localhost:8080
+# Base URL:  https://api.plane.so   (ou URL do seu Plane self-hosted remoto)
 # API Key:   <seu Personal Access Token>
 # Workspace: <slug do workspace>
 
 planecli whoami
+planecli project ls
 ```
 
 > **Por que `~/.plane_api` e não só `.bashrc`?**
 > Terminais abertos em background pelo Herdr nem sempre carregam `.bashrc` interativo. Salvar em `~/.plane_api` (`chmod 600`) garante que `planecli` funcione em qualquer terminal.
+
+### 3.2. Configurar credenciais dos agentes (`devos plane auth`)
+
+Os tokens ficam armazenados em `secrets/plane-tokens/instances/<instance_key>/` (`chmod 600`), isolados por URL e workspace:
+
+```bash
+# Opção A (mais rápida): 1 token padrão/serviço para todos os agentes deste workspace
+printf '%s\n' "$PLANE_API_TOKEN" | devos plane auth set --default --token-stdin --check
+
+# Opção B (identidade individual): 1 token por agente (com usuário/PAT próprio no Plane)
+printf '%s\n' "$PO_TOKEN"  | devos plane auth set po  --email po@sua-org.com  --token-stdin --check
+printf '%s\n' "$DEV_TOKEN" | devos plane auth set dev --email dev@sua-org.com --token-stdin --check
+
+# Conferir status e validar ao vivo na API
+devos plane auth status
+devos plane auth check
+```
+
+> Se um projeto usar outro servidor ou workspace diferente de `~/.plane_api`, basta informar `--base-url` e `--workspace` no `devos init` (ou no `devos plane auth set`).
 
 ---
 
@@ -96,16 +100,19 @@ planecli project create "Meu Sistema" -i "SYS" -d "Descrição curta do projeto"
 #    - Use --playbook (repetível) para copiar playbooks do catálogo para .devos/playbooks/
 cd /caminho/do/meu-sistema
 devos init -p "Meu Sistema" \
+  --base-url "https://api.plane.so" \
+  --workspace "minha-org" \
   --base-branch main \
   --test-cmd "npm test" \
   --lint-cmd "npm run lint" \
   --build-cmd "npm run build" \
   --sync-plane
 
-# 3. Provisione/sincronize os usuários dos agentes de .devos/agents/ neste projeto no Plane
-devos plane sync-agents
+# 3. Configure/valide as credenciais dos agentes para este projeto/workspace
+printf '%s\n' "$PLANE_API_TOKEN" | devos plane auth set --default --token-stdin --check
+devos plane auth check
 
-# 4. Valide toda a configuração do projeto (agentes, triggers, tokens, skills, .ai-memory.toml)
+# 4. Valide toda a configuração do projeto (agentes, triggers, tokens, skills, Plane remoto, .ai-memory.toml)
 devos doctor
 
 # 5. Commite a configuração na main (note que .devos/templates/ já é gitignored)
@@ -113,6 +120,36 @@ git add .devos .ai-memory.toml
 git commit -m "chore: configure herdr-dev-os (.devos/) and ai-memory"
 ```
 
-> **Pronto!** O projeto agora possui sua configuração isolada em `.devos/` (`config.toml`, `agents/`, `plane.yaml`, `skills.yaml`, `playbooks/`), `.ai-memory.toml` criado automaticamente para evitar fragmentação entre worktrees e agentes provisionados com usuários próprios no Plane.
+> **Pronto!** O projeto agora possui sua configuração isolada em `.devos/` (`config.toml`, `agents/`, `plane.yaml`, `skills.yaml`, `playbooks/`), `.ai-memory.toml` criado automaticamente para evitar fragmentação entre worktrees e integração multi-workspace pronta para o Plane remoto.
 
 **Próximo passo:** [Tutorial 02 — Operando uma Sprint Completa](02-operando-uma-sprint.md).
+
+---
+
+## Apêndice — Sandbox Plane local via Docker para testes E2E
+
+Use esta seção **apenas se precisar rodar testes ponta a ponta (E2E) locais** sem tocar em um Plane remoto.
+
+```bash
+# 1. Gerar .env na primeira vez
+cd /home/felipph/Projects/herdr-dev-os/plane
+cp .env.example .env
+sed -i "s|^SECRET_KEY=.*|SECRET_KEY=$(openssl rand -hex 32)|" .env
+sed -i "s|^LIVE_SERVER_SECRET_KEY=.*|LIVE_SERVER_SECRET_KEY=$(openssl rand -hex 32)|" .env
+sed -i "s|^AWS_ACCESS_KEY_ID=.*|AWS_ACCESS_KEY_ID=plane$(openssl rand -hex 8)|" .env
+sed -i "s|^AWS_SECRET_ACCESS_KEY=.*|AWS_SECRET_ACCESS_KEY=$(openssl rand -hex 24)|" .env
+
+# 2. Subir containers e aguardar migrations iniciais (~1-2 min no primeiro boot)
+devos plane sandbox up
+devos plane sandbox status
+docker wait plane-migrator-1
+
+# 3. Crie admin + workspace em http://localhost:8080 e configure o planecli local:
+planecli configure   # Base URL: http://localhost:8080
+
+# 4. Provisionar usuários de teste dos agentes direto no container local
+devos plane sandbox provision-agents
+
+# 5. Validar também o estado do sandbox Docker no doctor
+devos doctor --sandbox
+```

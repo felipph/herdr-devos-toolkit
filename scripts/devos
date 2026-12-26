@@ -49,10 +49,14 @@ Comandos:
                                                  Lista ou recompila agentes do projeto (.devos/agents) ou globais
   devos skills <ls|sync> [--repo <P>] [--global] Lista ou sincroniza skills do projeto (.devos/skills.yaml -> .agents/skills)
   devos playbooks ls [--repo <P>] [--global]     Lista playbooks ativos do projeto (.devos/playbooks/) e catálogo do toolkit
-  devos doctor [--repo <P>] [--no-live] [--json] Diagnóstico completo do ambiente, projeto .devos/, Plane, skills e tokens
-  devos plane <up|down|status|logs|sync-agents|pull|diff|apply|show>
-                                                 Gerencia o Plane: importa estrutura existente ('pull'), mostra diff ('diff')
-                                                 e aplica alterações de .devos/plane.yaml com confirmação explícita ('apply')
+  devos doctor [--repo <P>] [--no-live] [--sandbox] [--json]
+                                                 Diagnóstico do ambiente, projeto .devos/, Plane remoto, skills e tokens
+  devos plane <auth|pull|diff|apply|show|sandbox>
+                                                 Gerencia o Plane remoto (API-first):
+                                                   auth <set|status|check|remove>  Credenciais por workspace/agente
+                                                   pull | diff | apply | show      Sincroniza estrutura (.devos/plane.yaml)
+                                                   sandbox <up|down|status|logs|provision-agents>
+                                                                                   Sandbox Docker local opcional para E2E
   devos memory <status|search|setup>             Consulta e gerencia a memória persistente (ai-memory)
   devos board [PROJECT]                          Lista cards do projeto no Plane
   devos runtime [--repo <PATH>]                  Exibe runtime detectado (herdr/hc) e contexto do projeto atual
@@ -64,6 +68,11 @@ read_ctx_key() {
   local repo_dir="$1"
   local key="$2"
   python3 "${DEVOS_LIB}" --devos-home "${DEVOS_HOME}" --repo "${repo_dir}" context --key "${key}" 2>/dev/null || true
+}
+
+load_plane_env() {
+  local repo_dir="${1:-$(pwd)}"
+  eval "$(python3 "${DEVOS_LIB}" --devos-home "${DEVOS_HOME}" --repo "${repo_dir}" plane-env --shell 2>/dev/null || true)"
 }
 
 resolve_runtime() {
@@ -121,11 +130,125 @@ case "${SUBCMD}" in
     ACTION="${1:-status}"
     shift || true
     case "${ACTION}" in
+      auth)
+        AUTH_ACTION="${1:-status}"
+        shift || true
+        REPO_DIR="$(pwd)"
+        GLOBAL_FLAG=()
+        EXTRA_FLAGS=()
+        TARGET_AGENT=""
+        case "${AUTH_ACTION}" in
+          set)
+            while [[ $# -gt 0 ]]; do
+              case "$1" in
+                --repo)        REPO_DIR="$(cd "$2" && pwd)"; shift 2 ;;
+                --global)      GLOBAL_FLAG=(--global); shift ;;
+                --default)     EXTRA_FLAGS+=(--default); shift ;;
+                --email)       EXTRA_FLAGS+=(--email "$2"); shift 2 ;;
+                --token)       EXTRA_FLAGS+=(--token "$2"); shift 2 ;;
+                --token-stdin) EXTRA_FLAGS+=(--token-stdin); shift ;;
+                --base-url)    EXTRA_FLAGS+=(--base-url "$2"); shift 2 ;;
+                --workspace|-w) EXTRA_FLAGS+=(--workspace "$2"); shift 2 ;;
+                --check)       EXTRA_FLAGS+=(--check); shift ;;
+                -h|--help)
+                  echo "Uso: devos plane auth set [<agente>|--default] [--email <EMAIL>] [--token <TOK>|--token-stdin] [--base-url <URL>] [--workspace <SLUG>] [--repo <PATH>] [--global] [--check]"
+                  exit 0
+                  ;;
+                -*)            echo "Opção desconhecida: $1" >&2; exit 1 ;;
+                *)
+                  if [[ -z "${TARGET_AGENT}" ]]; then
+                    TARGET_AGENT="$1"; shift
+                  else
+                    echo "Argumento inesperado: $1" >&2; exit 1
+                  fi
+                  ;;
+              esac
+            done
+            AUTH_CMD=(python3 "${DEVOS_LIB}" --devos-home "${DEVOS_HOME}" --repo "${REPO_DIR}" ${GLOBAL_FLAG[@]+"${GLOBAL_FLAG[@]}"} plane-auth-set)
+            [[ -n "${TARGET_AGENT}" ]] && AUTH_CMD+=("${TARGET_AGENT}")
+            AUTH_CMD+=(${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"})
+            "${AUTH_CMD[@]}"
+            ;;
+          status|check)
+            HAS_CHECK=0
+            [[ "${AUTH_ACTION}" == "check" ]] && HAS_CHECK=1
+            while [[ $# -gt 0 ]]; do
+              case "$1" in
+                --repo)         REPO_DIR="$(cd "$2" && pwd)"; shift 2 ;;
+                --global)       GLOBAL_FLAG=(--global); shift ;;
+                --check)        HAS_CHECK=1; shift ;;
+                --base-url)     EXTRA_FLAGS+=(--base-url "$2"); shift 2 ;;
+                --workspace|-w) EXTRA_FLAGS+=(--workspace "$2"); shift 2 ;;
+                --json)         EXTRA_FLAGS+=(--json); shift ;;
+                -h|--help)
+                  echo "Uso: devos plane auth ${AUTH_ACTION} [--repo <PATH>] [--global] [--check] [--base-url <URL>] [--workspace <SLUG>] [--json]"
+                  exit 0
+                  ;;
+                *)              echo "Opção desconhecida: $1" >&2; exit 1 ;;
+              esac
+            done
+            [[ "${HAS_CHECK}" -eq 1 ]] && EXTRA_FLAGS+=(--check)
+            python3 "${DEVOS_LIB}" --devos-home "${DEVOS_HOME}" --repo "${REPO_DIR}" ${GLOBAL_FLAG[@]+"${GLOBAL_FLAG[@]}"} plane-auth-status ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"}
+            ;;
+          remove|rm)
+            while [[ $# -gt 0 ]]; do
+              case "$1" in
+                --repo)         REPO_DIR="$(cd "$2" && pwd)"; shift 2 ;;
+                --global)       GLOBAL_FLAG=(--global); shift ;;
+                --default)      EXTRA_FLAGS+=(--default); shift ;;
+                --email)        EXTRA_FLAGS+=(--email "$2"); shift 2 ;;
+                --base-url)     EXTRA_FLAGS+=(--base-url "$2"); shift 2 ;;
+                --workspace|-w) EXTRA_FLAGS+=(--workspace "$2"); shift 2 ;;
+                -h|--help)
+                  echo "Uso: devos plane auth remove [<agente>|--default] [--email <EMAIL>] [--base-url <URL>] [--workspace <SLUG>] [--repo <PATH>] [--global]"
+                  exit 0
+                  ;;
+                -*)             echo "Opção desconhecida: $1" >&2; exit 1 ;;
+                *)
+                  if [[ -z "${TARGET_AGENT}" ]]; then
+                    TARGET_AGENT="$1"; shift
+                  else
+                    echo "Argumento inesperado: $1" >&2; exit 1
+                  fi
+                  ;;
+              esac
+            done
+            AUTH_CMD=(python3 "${DEVOS_LIB}" --devos-home "${DEVOS_HOME}" --repo "${REPO_DIR}" ${GLOBAL_FLAG[@]+"${GLOBAL_FLAG[@]}"} plane-auth-remove)
+            [[ -n "${TARGET_AGENT}" ]] && AUTH_CMD+=("${TARGET_AGENT}")
+            AUTH_CMD+=(${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"})
+            "${AUTH_CMD[@]}"
+            ;;
+          *)
+            echo "Uso: devos plane auth <set|status|check|remove> [opções]" >&2
+            exit 1
+            ;;
+        esac
+        ;;
+      sandbox)
+        SB_ACTION="${1:-status}"
+        shift || true
+        case "${SB_ACTION}" in
+          up)               docker compose -f "${DEVOS_HOME}/plane/docker-compose.yml" --env-file "${DEVOS_HOME}/plane/.env" up -d "$@" ;;
+          down)             docker compose -f "${DEVOS_HOME}/plane/docker-compose.yml" --env-file "${DEVOS_HOME}/plane/.env" down "$@" ;;
+          status)           docker compose -f "${DEVOS_HOME}/plane/docker-compose.yml" --env-file "${DEVOS_HOME}/plane/.env" ps "$@" ;;
+          logs)             docker compose -f "${DEVOS_HOME}/plane/docker-compose.yml" --env-file "${DEVOS_HOME}/plane/.env" logs -f --tail=100 "$@" ;;
+          provision-agents|sync-agents)
+            "${DEVOS_HOME}/scripts/plane-provision-agents.sh" "$@"
+            ;;
+          *)
+            echo "Uso: devos plane sandbox <up|down|status|logs|provision-agents>" >&2
+            exit 1
+            ;;
+        esac
+        ;;
       up)             docker compose -f "${DEVOS_HOME}/plane/docker-compose.yml" --env-file "${DEVOS_HOME}/plane/.env" up -d "$@" ;;
       down)           docker compose -f "${DEVOS_HOME}/plane/docker-compose.yml" --env-file "${DEVOS_HOME}/plane/.env" down "$@" ;;
       status)         docker compose -f "${DEVOS_HOME}/plane/docker-compose.yml" --env-file "${DEVOS_HOME}/plane/.env" ps "$@" ;;
       logs)           docker compose -f "${DEVOS_HOME}/plane/docker-compose.yml" --env-file "${DEVOS_HOME}/plane/.env" logs -f --tail=100 "$@" ;;
-      sync-agents)    "${DEVOS_HOME}/scripts/plane-provision-agents.sh" "$@" ;;
+      sync-agents)
+        echo "Nota: 'devos plane sync-agents' é o utilitário do sandbox Docker local (plane/); para Plane remoto, use 'devos plane auth set/check'." >&2
+        "${DEVOS_HOME}/scripts/plane-provision-agents.sh" "$@"
+        ;;
       apply|sync-structure|diff)
         REPO_DIR="$(pwd)"
         PROJ_ARG=""
@@ -142,7 +265,7 @@ case "${SUBCMD}" in
             *)            echo "Opção desconhecida: $1" >&2; exit 1 ;;
           esac
         done
-        APPLY_CMD=(python3 "${DEVOS_LIB}" --devos-home "${DEVOS_HOME}" --repo "${REPO_DIR}" "${GLOBAL_FLAG[@]}" plane-apply "${EXTRA_FLAGS[@]}")
+        APPLY_CMD=(python3 "${DEVOS_LIB}" --devos-home "${DEVOS_HOME}" --repo "${REPO_DIR}" ${GLOBAL_FLAG[@]+"${GLOBAL_FLAG[@]}"} plane-apply ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"})
         [[ -n "${PROJ_ARG}" ]] && APPLY_CMD+=(-p "${PROJ_ARG}")
         "${APPLY_CMD[@]}"
         ;;
@@ -158,7 +281,7 @@ case "${SUBCMD}" in
             *)            echo "Opção desconhecida: $1" >&2; exit 1 ;;
           esac
         done
-        PULL_CMD=(python3 "${DEVOS_LIB}" --devos-home "${DEVOS_HOME}" --repo "${REPO_DIR}" plane-pull "${EXTRA_FLAGS[@]}")
+        PULL_CMD=(python3 "${DEVOS_LIB}" --devos-home "${DEVOS_HOME}" --repo "${REPO_DIR}" plane-pull ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"})
         [[ -n "${PROJ_ARG}" ]] && PULL_CMD+=(-p "${PROJ_ARG}")
         "${PULL_CMD[@]}"
         ;;
@@ -172,10 +295,10 @@ case "${SUBCMD}" in
             *)        echo "Opção desconhecida: $1" >&2; exit 1 ;;
           esac
         done
-        python3 "${DEVOS_LIB}" --devos-home "${DEVOS_HOME}" --repo "${REPO_DIR}" "${GLOBAL_FLAG[@]}" plane-show
+        python3 "${DEVOS_LIB}" --devos-home "${DEVOS_HOME}" --repo "${REPO_DIR}" ${GLOBAL_FLAG[@]+"${GLOBAL_FLAG[@]}"} plane-show
         ;;
       *)
-        echo "Uso: devos plane <up|down|status|logs|sync-agents|pull|diff|apply|show>" >&2
+        echo "Uso: devos plane <auth|sandbox|pull|diff|apply|show|up|down|status|logs|sync-agents>" >&2
         exit 1
         ;;
     esac
@@ -195,7 +318,7 @@ case "${SUBCMD}" in
     done
     case "${ACTION}" in
       ls)
-        python3 "${DEVOS_LIB}" --devos-home "${DEVOS_HOME}" --repo "${REPO_DIR}" "${GLOBAL_FLAG[@]}" agents-ls
+        python3 "${DEVOS_LIB}" --devos-home "${DEVOS_HOME}" --repo "${REPO_DIR}" ${GLOBAL_FLAG[@]+"${GLOBAL_FLAG[@]}"} agents-ls
         ;;
       reload)
         if [[ ${#GLOBAL_FLAG[@]} -gt 0 ]]; then
@@ -225,10 +348,10 @@ case "${SUBCMD}" in
     done
     case "${ACTION}" in
       ls)
-        python3 "${DEVOS_LIB}" --devos-home "${DEVOS_HOME}" --repo "${REPO_DIR}" "${GLOBAL_FLAG[@]}" skills-ls
+        python3 "${DEVOS_LIB}" --devos-home "${DEVOS_HOME}" --repo "${REPO_DIR}" ${GLOBAL_FLAG[@]+"${GLOBAL_FLAG[@]}"} skills-ls
         ;;
       sync)
-        python3 "${DEVOS_LIB}" --devos-home "${DEVOS_HOME}" --repo "${REPO_DIR}" "${GLOBAL_FLAG[@]}" skills-sync
+        python3 "${DEVOS_LIB}" --devos-home "${DEVOS_HOME}" --repo "${REPO_DIR}" ${GLOBAL_FLAG[@]+"${GLOBAL_FLAG[@]}"} skills-sync
         ;;
       *)
         echo "Uso: devos skills <ls|sync> [--repo <PATH>] [--global]" >&2
@@ -251,7 +374,7 @@ case "${SUBCMD}" in
     done
     case "${ACTION}" in
       ls)
-        python3 "${DEVOS_LIB}" --devos-home "${DEVOS_HOME}" --repo "${REPO_DIR}" "${GLOBAL_FLAG[@]}" playbooks-ls
+        python3 "${DEVOS_LIB}" --devos-home "${DEVOS_HOME}" --repo "${REPO_DIR}" ${GLOBAL_FLAG[@]+"${GLOBAL_FLAG[@]}"} playbooks-ls
         ;;
       *)
         echo "Uso: devos playbooks ls [--repo <PATH>] [--global]" >&2
@@ -266,15 +389,16 @@ case "${SUBCMD}" in
     EXTRA_FLAGS=()
     while [[ $# -gt 0 ]]; do
       case "$1" in
-        --repo)    REPO_DIR="$(cd "$2" && pwd)"; shift 2 ;;
-        --global)  GLOBAL_FLAG=(--global); shift ;;
-        --no-live) EXTRA_FLAGS+=(--no-live); shift ;;
-        --json)    EXTRA_FLAGS+=(--json); shift ;;
-        -c|--container) EXTRA_FLAGS+=(-c "$2"); shift 2 ;;
-        *)         echo "Opção desconhecida: $1" >&2; exit 1 ;;
+        --repo)                   REPO_DIR="$(cd "$2" && pwd)"; shift 2 ;;
+        --global)                 GLOBAL_FLAG=(--global); shift ;;
+        --no-live)                EXTRA_FLAGS+=(--no-live); shift ;;
+        --json)                   EXTRA_FLAGS+=(--json); shift ;;
+        --sandbox|--check-docker) EXTRA_FLAGS+=(--sandbox); shift ;;
+        -c|--container)           EXTRA_FLAGS+=(-c "$2"); shift 2 ;;
+        *)                        echo "Opção desconhecida: $1" >&2; exit 1 ;;
       esac
     done
-    python3 "${DEVOS_LIB}" --devos-home "${DEVOS_HOME}" --repo "${REPO_DIR}" "${GLOBAL_FLAG[@]}" doctor "${EXTRA_FLAGS[@]}"
+    python3 "${DEVOS_LIB}" --devos-home "${DEVOS_HOME}" --repo "${REPO_DIR}" ${GLOBAL_FLAG[@]+"${GLOBAL_FLAG[@]}"} doctor ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"}
     ;;
 
   ps|ls)
@@ -348,6 +472,7 @@ case "${SUBCMD}" in
     RESOLVED_ROOT="$(read_ctx_key "${REPO_DIR}" "repo_root")"
     [[ -n "${RESOLVED_ROOT}" ]] && REPO_DIR="${RESOLVED_ROOT}"
 
+    load_plane_env "${REPO_DIR}"
     RT="$(resolve_runtime "${PREFERRED_RT}" "${REPO_DIR}")"
     REPO_NAME="$(basename "${REPO_DIR}" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g')"
     TERM_NAME="manager-${REPO_NAME}"
@@ -472,7 +597,7 @@ print("\t".join([
       esac
     done
     RT="$(resolve_runtime "${PREFERRED_RT}" "$(pwd)")"
-    python3 "${HERDR_RT}" --runtime "${RT}" check-credits "${TERM_TARGET}" "${OUT_JSON[@]}"
+    python3 "${HERDR_RT}" --runtime "${RT}" check-credits "${TERM_TARGET}" ${OUT_JSON[@]+"${OUT_JSON[@]}"}
     ;;
 
   fallback)
@@ -700,7 +825,7 @@ print("\t".join([
       --issue "${WATCH_ISSUE}" \
       --timeout "${TIMEOUT}" \
       --devos-bin "${DEVOS_HOME}/scripts/devos" \
-      "${AUTO_FALLBACK[@]}"
+      ${AUTO_FALLBACK[@]+"${AUTO_FALLBACK[@]}"}
     ;;
 
   memory)
@@ -720,7 +845,22 @@ print("\t".join([
     ;;
 
   board)
-    PROJECT="${1:-$(read_ctx_key "$(pwd)" "plane_project")}"
+    REPO_DIR="$(pwd)"
+    PROJECT=""
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --repo) REPO_DIR="$(cd "$2" && pwd)"; shift 2 ;;
+        *)
+          if [[ -z "${PROJECT}" ]]; then
+            PROJECT="$1"; shift
+          else
+            echo "Argumento inesperado: $1" >&2; exit 1
+          fi
+          ;;
+      esac
+    done
+    load_plane_env "${REPO_DIR}"
+    [[ -z "${PROJECT}" ]] && PROJECT="$(read_ctx_key "${REPO_DIR}" "plane_project")"
     if [[ -n "${PROJECT}" ]]; then
       planecli --no-cache wi ls -p "${PROJECT}"
     else
@@ -757,6 +897,7 @@ print("\t".join([
     RESOLVED_ROOT="$(read_ctx_key "${REPO_DIR}" "repo_root")"
     [[ -n "${RESOLVED_ROOT}" ]] && REPO_DIR="${RESOLVED_ROOT}"
 
+    load_plane_env "${REPO_DIR}"
     RT="$(resolve_runtime "${PREFERRED_RT}" "${REPO_DIR}")"
     PROJECT="$(read_ctx_key "${REPO_DIR}" "plane_project")"
     BASE_BRANCH="$(read_ctx_key "${REPO_DIR}" "base_branch")"

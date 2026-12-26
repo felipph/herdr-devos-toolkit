@@ -151,6 +151,58 @@ class HerdrRuntimeTestCase(unittest.TestCase):
         self.assertEqual(rc, 42)
         self.assertIn("credit_exhausted", buf.getvalue())
 
+    def test_get_issue_state_passes_plane_env_from_project_config(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            proj = tmp / "proj"
+            (proj / ".devos").mkdir(parents=True)
+            (proj / ".devos" / "config.toml").write_text(
+                '[plane]\n'
+                'base_url = "https://plane.custom.local/"\n'
+                'workspace = "ws-herdr"\n'
+                'project = "HRD"\n',
+                encoding="utf-8",
+            )
+            fake_home = tmp / "home"
+            fake_home.mkdir()
+
+            captured: dict[str, object] = {}
+
+            def fake_run(cmd: list[str], **kwargs: object) -> mock.Mock:
+                captured["cmd"] = cmd
+                captured["env"] = kwargs.get("env")
+                return mock.Mock(returncode=0, stdout='{"state": "In Progress"}')
+
+            clean_env = {
+                "HOME": str(fake_home),
+                "DEVOS_PLANE_BASE_URL": "",
+                "DEVOS_PLANE_WORKSPACE": "",
+                "PLANE_BASE_URL": "",
+                "PLANE_WORKSPACE": "",
+                "PLANE_API_KEY": "",
+            }
+            with (
+                mock.patch.dict(os.environ, clean_env, clear=False),
+                mock.patch.object(
+                    herdr_runtime.devos_lib,
+                    "_plane_tokens_base_dir",
+                    return_value=tmp / "secrets" / "plane-tokens",
+                ),
+                mock.patch.object(herdr_runtime.subprocess, "run", side_effect=fake_run),
+            ):
+                state = herdr_runtime._get_issue_state("HRD-42", repo_dir=str(proj))
+
+            self.assertEqual(state, "In Progress")
+            self.assertEqual(
+                captured["cmd"],
+                ["planecli", "--no-cache", "wi", "show", "HRD-42", "--no-comments", "--json"],
+            )
+            env = captured["env"]
+            self.assertIsInstance(env, dict)
+            assert isinstance(env, dict)
+            self.assertEqual(env.get("PLANE_BASE_URL"), "https://plane.custom.local")
+            self.assertEqual(env.get("PLANE_WORKSPACE"), "ws-herdr")
+
 
 if __name__ == "__main__":
     unittest.main()

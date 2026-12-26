@@ -1,8 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Provisiona de forma idempotente 1 usuário + APIToken no Plane para cada agente
-# do projeto atual (.devos/agents/*.yaml) ou padrão global (--global).
+# UTILITÁRIO EXCLUSIVO DO SANDBOX / E2E LOCAL (`plane/` via Docker).
+# Para instâncias remotas do Plane (Cloud ou self-hosted), use:
+#   devos plane auth set / devos plane auth check
+#
+# Provisiona de forma idempotente 1 usuário + APIToken no container local do Plane
+# para cada agente do projeto atual (.devos/agents/*.yaml) ou padrão global (--global).
 # Reaproveita usuários pelo email definido no YAML e aplica features de .devos/plane.yaml.
 
 SOURCE="${BASH_SOURCE[0]}"
@@ -30,9 +34,14 @@ while [[ $# -gt 0 ]]; do
     --all-projects) ALL_PROJECTS=1; shift ;;
     -h|--help)
       cat <<EOF
-Uso: devos plane sync-agents [opções]
+Uso: devos plane sandbox provision-agents [opções]   (alias legado: devos plane sync-agents)
 
-Provisiona usuários + tokens dos agentes no Plane (reaproveitando por email).
+ATENÇÃO: Utilitário exclusivo do sandbox/E2E local (plane/ via Docker).
+Para instâncias remotas do Plane (Cloud ou self-hosted), use:
+  devos plane auth set <agente>   (ou --default)
+  devos plane auth check
+
+Provisiona usuários + tokens dos agentes no container Docker local do Plane (reaproveitando por email).
 Dentro de um projeto com .devos/, usa os agentes de .devos/agents/ e vincula ao projeto do repo.
 Fora de um projeto ou com --global, usa os agentes padrão do toolkit em todos os projetos.
 
@@ -244,10 +253,15 @@ print("__DEVOS_JSON_END__")
 PY
 )"
 
-RESULT_JSON="${RESULT_JSON}" python3 - "${TOKENS_DIR}" <<'PY'
-import json, os, re, stat, sys
+LOCAL_BASE_URL="${PLANE_BASE_URL:-http://localhost:8080}"
 
-tokens_dir = sys.argv[1]
+RESULT_JSON="${RESULT_JSON}" python3 - "${DEVOS_HOME}" "${TOKENS_DIR}" "${LOCAL_BASE_URL}" <<'PY'
+import json, os, re, stat, sys
+from urllib.parse import urlparse
+
+devos_home = sys.argv[1]
+tokens_dir = sys.argv[2]
+local_base_url = sys.argv[3]
 by_email_dir = os.path.join(tokens_dir, "by-email")
 os.makedirs(by_email_dir, exist_ok=True)
 raw = os.environ["RESULT_JSON"]
@@ -258,17 +272,41 @@ if start == -1 or end == -1:
     sys.exit(1)
 
 data = json.loads(raw[start + len("__DEVOS_JSON_START__"):end].strip())
-print(f"Workspace: {data['workspace']} | Projetos sincronizados: {', '.join(data['projects']) or '(nenhum)'}")
+
+def _compute_instance_key(base_url: str, ws: str) -> str:
+    sys.path.insert(0, os.path.join(devos_home, "scripts"))
+    try:
+        import devos_lib
+        fn = getattr(devos_lib, "compute_plane_instance_key", None)
+        if callable(fn):
+            return str(fn(base_url, ws))
+    except Exception:
+        pass
+    parsed = urlparse(base_url or "http://localhost:8080")
+    host = (parsed.netloc or parsed.path or "localhost:8080").strip().lower()
+    host_part = re.sub(r"[^a-z0-9._-]+", "-", host).strip("-") or "default"
+    ws_part = re.sub(r"[^a-z0-9._-]+", "-", (ws or "default").strip().lower()).strip("-") or "default"
+    return f"{host_part}__{ws_part}"
+
+instance_key = _compute_instance_key(local_base_url, data["workspace"])
+inst_by_email_dir = os.path.join(tokens_dir, "instances", instance_key, "by-email")
+os.makedirs(inst_by_email_dir, exist_ok=True)
+os.chmod(os.path.join(tokens_dir, "instances"), stat.S_IRWXU)
+os.chmod(os.path.join(tokens_dir, "instances", instance_key), stat.S_IRWXU)
+os.chmod(inst_by_email_dir, stat.S_IRWXU)
+
+print(f"Workspace: {data['workspace']} (instância: {instance_key}) | Projetos sincronizados: {', '.join(data['projects']) or '(nenhum)'}")
 print("")
 print(f"{'AGENTE':<14} {'STATUS':<8} {'ROLE':<7} {'DISPLAY NAME':<20} {'EMAIL'}")
 print("-" * 78)
 
 for a in data["agents"]:
     email_key = re.sub(r"[^a-z0-9._-]+", "_", a["email"].strip().lower()).strip("_") or a["name"]
-    email_tok_path = os.path.join(by_email_dir, f"{email_key}.token")
-    with open(email_tok_path, "w", encoding="utf-8") as f:
-        f.write(a["token"] + "\n")
-    os.chmod(email_tok_path, stat.S_IRUSR | stat.S_IWUSR)
+    for target_dir in (by_email_dir, inst_by_email_dir):
+        email_tok_path = os.path.join(target_dir, f"{email_key}.token")
+        with open(email_tok_path, "w", encoding="utf-8") as f:
+            f.write(a["token"] + "\n")
+        os.chmod(email_tok_path, stat.S_IRUSR | stat.S_IWUSR)
 
     # Mantém compatibilidade com <agent>.token quando o email segue o padrão do agente ou não existe ainda
     legacy_tok_path = os.path.join(tokens_dir, f"{a['name']}.token")
@@ -281,5 +319,5 @@ for a in data["agents"]:
     print(f"{a['name']:<14} {a['status']:<8} {role_str:<7} {a['display_name']:<20} {a['email']}")
 
 print("")
-print(f"Tokens salvos com permissão 600 em: {tokens_dir}")
+print(f"Tokens salvos com permissão 600 em: {tokens_dir} e {inst_by_email_dir}")
 PY
