@@ -9,8 +9,9 @@ Repository guide for coding agents working on **`herdr-dev-os`** (`herdr-devos-t
 
 ## Engineering Rules
 
-- **Project-first (`.devos/`) & Plane API-first:** all runtime commands operate against remote Plane via API/`planecli`; `plane/` Docker Compose is strictly an optional local E2E sandbox.
-- **Deterministic guardrails over prompts:** enforce critical invariants (worktree isolation, Plane gates, explicit destructive confirmations) in code (`scripts/`), not only in agent prompts.
+- **Project-first (`.devos/`), tracker-agnostic & API-first:** all runtime commands operate via API against remote trackers/docs (Plane today; GitHub Issues and Jira/Confluence planned); `plane/` Docker Compose is strictly an optional local E2E sandbox.
+- **Composable contracts & zero legacy baggage:** expose clean `--json` outputs/adapters and migrate registered projects via `install.sh` / upgrade scripts instead of carrying legacy compatibility layers indefinitely.
+- **Deterministic guardrails over prompts:** enforce critical invariants (worktree isolation, workflow gates, explicit destructive confirmations) in code (`scripts/`), not only in agent prompts.
 - **Cross-shell safety:** keep bash scripts compatible with macOS Bash 3.2 under `set -euo pipefail` (guard potentially empty arrays as `${ARR[@]+"${ARR[@]}"}`).
 - **Verification before done:**
   - Bash syntax: `bash -n scripts/devos scripts/devos-init.sh scripts/install.sh scripts/run-agent.sh scripts/worktree.sh scripts/plane-provision-agents.sh`

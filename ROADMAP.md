@@ -1,16 +1,21 @@
 # Roadmap — `herdr-dev-os`
 
-> **Visão de Produto:** Transformar repositórios comuns em ambientes de engenharia multi-agente **orientados por projeto**, **auditáveis** e **Human-in-the-Loop**, unindo **Herdr** (execução TUI/GUI), **Plane** (fonte de verdade do trabalho), **Git Worktrees** (isolamento de código) e **ai-memory** (memória técnica persistente).
+> **Visão de Produto:** Transformar repositórios comuns em ambientes de engenharia multi-agente **Scrum com fluxo, gates e atores flexíveis**, **orientados por projeto (`.devos/`)**, **auditáveis**, **agnósticos de issue tracker** e **Human-in-the-Loop** — unindo **Herdr** (TUI `herdr` como runtime primário + GUI `hc`/`herdr-app`), **3 portas desacopladas** (**Work Tracker**, **Docs/Specs** e **Agent Memory**) e **Git Worktrees** (isolamento de código).
 
 ---
 
 ## Princípios de Produto
 
-1. **Projeto primeiro (`.devos/`), padrão global só como ponto de partida:** cada repositório define seus próprios agentes, fluxo no Plane, skills, modelos, comandos e playbooks. Nada é forçado globalmente sobre projetos existentes.
-2. **Plane como Source of Truth — sempre tratado como remoto (API-first):** estado, decisões, critérios de aceite, RFCs e evidências de teste/QA vivem nos cards, e toda integração do `herdr-dev-os` fala com o Plane exclusivamente via API (`planecli` / REST). A instância Docker local em `plane/` serve **única e exclusivamente para testes ponta a ponta (E2E) / sandbox** — jamais como premissa de runtime.
-3. **Human-in-the-Loop nos pontos de alavancagem:** autonomia alta na execução (implementação, testes, revisão), com gates explícitos para o humano aprovar escopo, arquitetura e merge.
-4. **Guarda-corpos determinísticos > instruções em prompt:** sempre que uma regra for crítica (não tocar em `main`, não rodar card em `Done`, exigir confirmação antes de alterar o Plane), o CLI deve garantir em código, não depender apenas da obediência do modelo.
-5. **Agnóstico de harness e de modelo:** roteamento por papel/projeto com escalonamento (`-strong`) e fallback automático por falta de créditos/cota, trocando de CLI ou modelo sem reescrever o processo.
+1. **Projeto primeiro (`.devos/`), composição livre sobre perfis rígidos:** cada repositório compõe livremente seus atores/agentes, fluxo de trabalho, gates humanos, skills, modelos, comandos e playbooks. Padrões globais e *starters* no `init` são apenas pontos de partida — nunca travam o projeto em runtime.
+2. **Source of Truth remota e agnóstica de tracker/docs (API-first):** estado, decisões, critérios de aceite, RFCs e evidências vivem fora do terminal em **3 portas independentes**:
+   - **Work Tracker** (`plane` hoje; `github` e `jira` planejados) — cards, estados, transições, comentários e sprints/cycles;
+   - **Docs / Specs** (`plane-pages`, `repo-markdown`, `confluence`) — RFCs, ADRs, retrospectivas e documentação formal;
+   - **Agent Memory** (`ai-memory`) — memória técnica persistente compartilhada entre sessões e harnesses.
+   A instância Docker local em `plane/` serve **única e exclusivamente como sandbox opcional para testes ponta a ponta (E2E)** — jamais como premissa de runtime.
+3. **Human-in-the-Loop nos pontos de alavancagem:** autonomia alta na execução (implementação, testes, revisão), com revisão humana explícita nos gates entre atores (escopo, arquitetura, merge e quaisquer outros gates configurados pelo projeto).
+4. **Guarda-corpos determinísticos > instruções em prompt:** sempre que uma regra for crítica (não tocar em `main`, não rodar card em `Done`, exigir confirmação antes de alterar o tracker), o CLI garante em código, não depende apenas da obediência do modelo.
+5. **Agnóstico de harness e de modelo:** roteamento por papel/projeto (e evolução para faixas de complexidade) com escalonamento (`-strong`) e fallback automático por falta de créditos/cota, trocando de CLI ou modelo sem reescrever o processo.
+6. **Contratos composáveis (JSON-first) e política zero legado:** comandos com saídas estruturadas (`--json`) e adaptadores limpos para facilitar reuso futuro; quando um contrato evolui, os scripts de instalação/atualização (`install.sh` / `devos upgrade`) migram os projetos registrados e o código legado é removido em vez de arrastar camadas de compatibilidade indefinidamente.
 
 ---
 
@@ -21,12 +26,14 @@
 
 - **Configuração de instância e workspace do Plane por projeto:**
   - Suporte nativo a `plane.base_url`, `plane.workspace` e `plane.project` em `.devos/config.toml` e via `devos init --base-url --workspace`.
-  - Novo comando `devos_lib.py plane-env --shell` consumido automaticamente por `devos-agent-exec` (`scripts/run-agent.sh`), `devos run` e `devos board`, propagando `PLANE_BASE_URL`, `PLANE_WORKSPACE` e `PLANE_API_KEY` do projeto atual.
+  - Comando `devos_lib.py plane-env --shell` consumido automaticamente por `devos-agent-exec` (`scripts/run-agent.sh`), `devos run`, `devos board` e `herdr_runtime.py`, propagando `PLANE_BASE_URL`, `PLANE_WORKSPACE` e `PLANE_API_KEY` do projeto atual.
 - **Gestão declarativa de credenciais para Plane remoto (`devos plane auth`):**
-  - Subcomandos `devos plane auth <set|status|check|remove>` com isolamento por instância/workspace (`secrets/plane-tokens/instances/<instance_key>/`), suporte a token padrão (`--default`), leitura segura via `--token-stdin` e validação ao vivo (`--check`).
+  - Subcomandos `devos plane auth <set|status|check|remove>` com isolamento estrito por instância/workspace (`secrets/plane-tokens/instances/<instance_key>/`), suporte a token padrão compartilhado (`--default`), leitura segura via `--token-stdin` e validação ao vivo (`--check`).
 - **Remoção de acoplamento Docker e isolamento do sandbox E2E:**
   - `devos init`, `devos doctor` e `devos plane pull | diff | apply` operam 100% via API HTTP/`planecli` para qualquer Plane remoto (Cloud ou self-hosted).
-  - Ambiente Docker local isolado em `devos plane sandbox <up|down|status|logs|provision-agents>` (mantendo aliases retrocompatíveis `up|down|status|logs|sync-agents`) e checagem Docker opcional via `devos doctor --sandbox` (`--check-docker`).
+  - Ambiente Docker local isolado em `devos plane sandbox <up|down|status|logs|provision-agents>` e checagem Docker opcional via `devos doctor --sandbox`.
+- **Operação de subagentes no Herdr & testes:**
+  - Guias operacionais de desenvolvimento do toolkit em `AGENTS.md` e `HERDR.md` (incluindo matriz experimental de roteamento por complexidade, revisão cruzada e higiene de contexto) e suíte ampliada para 29 testes automatizados (compatível com macOS Bash 3.2).
 
 ---
 
@@ -40,80 +47,98 @@
   - Memória persistente compartilhada (`ai-memory`) com protocolo cirúrgico por papel e `.ai-memory.toml` na raiz.
   - Validado em campo em 3 Sprints completas de uma aplicação fullstack real (`pokedex`: Java/Spring + Angular + Playwright).
 - **Fluxo por projeto consolidado em `.devos/`:**
-  - `.devos/config.toml` (migração automática de `.devos.toml`), `.devos/agents/`, `.devos/plane.yaml`, `.devos/skills.yaml`, `.devos/skills/`, `.devos/playbooks/`, `.devos/schemas/`, `.devos/protocols/` e `.devos/templates/` (templates compilados com namespace `<projeto>--<agente>`).
+  - `.devos/config.toml`, `.devos/agents/`, `.devos/plane.yaml`, `.devos/skills.yaml`, `.devos/skills/`, `.devos/playbooks/`, `.devos/schemas/`, `.devos/protocols/` e `.devos/templates/` (templates compilados com namespace `<projeto>--<agente>`).
   - Registro e atualização automática de projetos no `./scripts/install.sh`.
 - **Plane declarativo e seguro por projeto:**
   - `devos init` inspeciona projetos já existentes no Plane e adota o fluxo atual em `.devos/plane.yaml` sem sobrescrever.
   - Fluxo `devos plane pull` → `devos plane show` → `devos plane diff` → `devos plane apply` com confirmação explícita (exigindo digitar `aplicar` quando há remoções).
-  - `devos plane sync-agents` contextualizado para `.devos/agents/` do projeto atual e tokens indexados por email (`secrets/plane-tokens/by-email/`).
 - **Skills e Playbooks por projeto:**
   - Allowlist de skills, `optional_skills`, skills locais em `.devos/skills/` e overrides por agente (`add`/`remove`/`only`), com sync automático para `.agents/skills/` (excluído via `.git/info/exclude` e limpo no `devos-worktree remove`).
-  - Playbooks por projeto em `.devos/playbooks/*.md` (`devos init --playbook <nome>`, `devos playbooks ls`) e prompts base (`architect`, `dev-backend`, `dev-frontend`, `qa`) desacoplados de stack fixa.
+  - Playbooks por projeto em `.devos/playbooks/*.md` (`devos init --playbook <nome>`, `devos playbooks ls`) e prompts base desacoplados de stack fixa.
 - **Driver unificado de runtime (`scripts/herdr_runtime.py`) e resiliência:**
-  - Suporte nativo ao **Herdr TUI (`herdr`)** e ao **Herdr Core/GUI (`hc` / `herdr-app`)** com autodetecção (`devos runtime`) e comandos unificados (`ps`, `send`, `read`, `kill`, `wait`, `watch`).
+  - Suporte ao **Herdr TUI (`herdr`)** e ao **Herdr Core/GUI (`hc` / `herdr-app`)** com autodetecção (`devos runtime`) e comandos unificados (`ps`, `send`, `read`, `kill`, `wait`, `watch`).
   - Precedência de modelos (`DEVOS_MODEL` > `.devos/config.toml` > YAML default), variantes `-strong` e `-fallback`, `devos check-credits`, `devos fallback` e `devos wait --auto-fallback`.
 - **Qualidade, validação e governança:**
   - Guarda de despacho em `devos run` (inclusive com `--role`), bloqueando estados finais (`Done`/`Cancelled`), gates humanos (`Blocked`/`Ready to Merge`) e cards `retro`/`doc`, com escape explícito `--force`.
-  - Comando `devos doctor [--no-live] [--json]` para diagnóstico completo do ambiente e de `.devos/`.
-  - JSON Schemas oficiais em `schemas/` (`agent.schema.json`, `plane.schema.json`, `skills.schema.json`) vinculados via `# yaml-language-server: $schema=...` e propagados para `.devos/schemas/`.
-  - Suíte de testes automatizados (`tests/` com 22 testes) + CI (`.github/workflows/ci.yml`) e tutoriais `docs/01..03` sincronizados.
+  - Comando `devos doctor`, JSON Schemas oficiais em `schemas/`, suíte de testes (`tests/`) + CI (`.github/workflows/ci.yml`) e tutoriais `docs/01..03`.
 
 ---
 
 ## Para Onde Vamos
 
-### Fase 2 — Gates Determinísticos & Qualidade de Processo (`v0.2.0` · Prioridade Imediata)
-*Objetivo: transformar em código as lições recorrentes observadas nas retrospectivas das Sprints 2 e 3.*
+### Fase 2 — Runtime Herdr Nativo & Abstração Tracker/Docs (`v0.2.0` · Prioridade Imediata)
+*Objetivo: estabelecer a fundação limpa — protocolo nativo de agentes no Herdr e portas desacopladas de Tracker/Docs — antes de construir os gates de processo sobre ela, eliminando código legado via migração automática.*
 
-- [ ] **Gates de entrada configuráveis em `.devos/plane.yaml`:**
-  - Permitir regras por estado/label — ex.: bloquear entrada em `In Progress` se um card com impacto de contrato/API não tiver Story pai (`parent`) ou comentário `[ARCHITECT]` (RFC) vinculado.
+- [ ] **Modernização do `scripts/herdr_runtime.py` (TUI nativo + GUI limpo):**
+  - Migrar o backend **Herdr TUI (`herdr`, primário)** para o protocolo nativo de agentes (`herdr agent start --kind <agy|cursor|...>`, `herdr agent prompt --wait`, `herdr agent wait`, `herdr agent get/read` e estados nativos `idle`/`working`/`blocked`/`done`), removendo polling heurístico legado onde houver suporte nativo.
+  - Manter suporte limpo ao **Herdr GUI (`hc` / `herdr-app`)** sob a mesma interface de runtime, sem arrastar shims legados.
+- [ ] **Extração das portas `TrackerAdapter` e `DocsAdapter`:**
+  - Desacoplar toda lógica central (`devos_lib.py`, `devos`, `herdr_runtime.py`, protocolos) de chamadas diretas a `planecli`, introduzindo uma interface fina `TrackerAdapter` (cards, estados, labels, comentários, transições, ciclos) com **`plane` como primeiro adaptador 100% funcional**.
+  - Definir o contrato `DocsAdapter` para documentação formal (RFCs, ADRs, retrospectivas), separando-o claramente de `Tracker` e de `ai-memory` (`Memory`).
+- [ ] **Migração automática e remoção de legado:**
+  - Atualizar `install.sh` / rotinas de migração para atualizar automaticamente projetos registrados para os novos contratos (ex.: `.devos/plane.yaml` → `.devos/tracker.yaml`, remoção de aliases/shins antigos e limpeza de `.devos.toml` legado).
+
+---
+
+### Fase 3 — Gates Determinísticos & Qualidade de Processo (`v0.3.0` · Próximo Ciclo)
+*Objetivo: transformar em código — já 100% agnósticos de tracker — as lições recorrentes observadas em campo nas sprints reais.*
+
+- [ ] **Gates de entrada configuráveis no fluxo do tracker:**
+  - Permitir regras por estado/label na definição declarativa do fluxo — ex.: bloquear entrada em `In Progress` se um card com impacto de contrato/API não tiver Story pai (`parent`) ou RFC `[ARCHITECT]` vinculado.
 - [ ] **Comando `devos verify` (gate padronizado antes de `QA / Review`):**
-  - Executar os comandos configurados em `.devos/config.toml` (`commands.lint`, `commands.test`, `commands.build`), validar `git status` limpo (incluindo arquivos untracked que travam rebase) e checar se a worktree está atualizada em relação à `base_branch`, gerando resumo pronto para o comentário de handoff.
-- [ ] **Regra de evidência mínima para `Done`:**
-  - Verificação assistida garantindo que nenhum card de entrega seja encerrado sem comentário `[QA]` com evidências de checks; fallback limpo para retros/docs quando a instância do Plane não expuser a API de Pages/Documents.
+  - Executar os comandos configurados em `.devos/config.toml` (`commands.lint`, `commands.test`, `commands.build`), validar `git status` limpo (incluindo arquivos untracked que travam rebase) e checar se a worktree está atualizada em relação à `base_branch`, gerando resumo pronto (e `--json`) para o handoff.
+- [ ] **Regra de evidência mínima para `Done` + publicação via `DocsAdapter`:**
+  - Verificação assistida garantindo que nenhum card de entrega seja encerrado sem comentário `[QA]` com evidências de checks; publicação padronizada de RFCs e retrospectivas pelo `DocsAdapter` configurado do projeto.
 - [ ] **Assistente do Gate Humano #3 (`devos merge <ISSUE-ID>`):**
-  - Mostra diff resumido + evidências do QA, pede confirmação explícita do humano, realiza merge (ou cria PR), limpa worktree + branch e move o card para `Done`.
+  - Mostra diff resumido + evidências do QA, pede confirmação explícita do humano, realiza merge (ou cria PR), limpa worktree + branch e move o card para `Done` no tracker ativo.
 - [ ] **Isolamento de ambiente em worktrees paralelas:**
   - Convenção/variáveis automáticas por worktree (ex.: `DEVOS_PORT_OFFSET` / `PLAYWRIGHT_PORT`) para evitar colisão de portas quando 2 agentes rodam testes E2E ou dev servers simultaneamente.
 
 ---
 
-### Fase 3 — Onboarding, Upgrade & Catálogo de Stacks (`v0.3.0` · Médio Prazo)
-*Objetivo: reduzir atrito para adotar e manter `.devos/` em múltiplos repositórios e stacks diferentes.*
+### Fase 4 — Novos Conectores, Composição Livre & Upgrade (`v0.4.0` · Médio Prazo)
+*Objetivo: provar a portabilidade da abstração em múltiplos trackers/wikis e dar total liberdade para compor times e manter `.devos/` atualizado.*
 
-- [ ] **Wizard de onboarding (`devos init --interactive`):**
-  - Detecta automaticamente stack do repositório, sugere `test`/`lint`/`build`, permite escolher quais agentes ativar, quais playbooks copiar e conecta ao projeto/workspace no Plane remoto.
-- [ ] **Upgrade não-destrutivo de `.devos/` (`devos upgrade`):**
-  - Compara `.devos/agents/`, `.devos/protocols/`, `.devos/schemas/` e `.devos/plane.yaml` com a versão atual do toolkit e mostra diff interativo para incorporar melhorias sem sobrescrever customizações do projeto.
-- [ ] **Catálogo ampliado de playbooks e perfis de equipe:**
-  - Novos playbooks de referência (ex.: Python/FastAPI, TypeScript/Node, React/Next.js, Go) e perfis enxutos de projeto (ex.: `minimal` com PO + Dev + QA vs `full-scrum` com os 10 papéis).
+- [ ] **Conector `GitHub Issues` (`Tracker`) + `Repo Markdown` (`Docs`):**
+  - Primeiro conector adicional validando a abstração em produção (inclusive utilizável neste próprio repositório).
+- [ ] **Conector `Jira` (`Tracker`) + `Confluence` (`Docs`):**
+  - Suporte corporativo completo a projetos que operam com issues/sprints no Jira e RFCs/ADRs/retros no Confluence.
+- [ ] **Composição livre de atores e catálogo ampliado:**
+  - Permitir compor a equipe livremente por projeto (`devos init --agents po,dev,qa`, `devos agents add/remove <ator>` a partir do catálogo), oferecendo *starters* (ex.: `--starter full-scrum`) apenas como atalho opcional na inicialização — sem perfis rígidos em runtime.
+  - Ampliar o catálogo opcional de playbooks de stack (ex.: Python/FastAPI, TypeScript/Node, React/Next.js, Go).
+- [ ] **Upgrade e migração controlada de `.devos/` (`devos upgrade`):**
+  - Comparar `.devos/agents/`, `.devos/protocols/`, `.devos/schemas/` e fluxo do tracker com a versão atual do toolkit, exibindo diff claro e aplicando migrações de contrato sem perder customizações do projeto.
+- [ ] **Graduação de padrões experimentais (se validados em campo):**
+  - Incorporar como capacidades nativas do `devos` o que provar valor na operação real deste repo — em especial **roteamento por faixas de complexidade** (`--tier trivial|medium|hard|complex`), **revisão cruzada** e **higiene de contexto** (`devos reset` / reciclagem limpa de sessão).
 
 ---
 
-### Fase 4 — Observabilidade, Custos & Orquestração Inteligente (`v1.0.0` · Longo Prazo)
+### Fase 5 — Observabilidade, Orquestração Inteligente & Empacotamento (`v1.0.0` · Longo Prazo)
 *Objetivo: fechar o ciclo de melhoria contínua com dados reais de engenharia e orquestração mais inteligente.*
 
 - [ ] **Telemetria de Sprint e Retrospectiva Assistida (`devos metrics` / `devos retro`):**
-  - Consolidar automaticamente a partir do Plane e do `ai-memory`: lead time por etapa, taxa de reprovação no QA, frequência de uso de `-strong` e `-fallback` por papel/modelo, e rascunho estruturado de retrospectiva.
+  - Consolidar automaticamente a partir do `TrackerAdapter` e do `ai-memory`: lead time por etapa, taxa de reprovação no QA, frequência de uso de `-strong` e `-fallback` por papel/modelo, e rascunho estruturado de retrospectiva (publicável via `DocsAdapter`).
 - [ ] **Despacho consciente de dependências e conflitos de arquivo:**
   - Ler `Depende de:` e a seção `Arquivos (criar/alterar)` das sub-tasks para montar ondas de execução paralela seguras (avisando o SM/Manager antes de disparar duas tasks que tocam os mesmos arquivos).
-- [ ] **Modo de orquestração assistida contínua (`devos autopilot` / fila controlada):**
-  - Loop opcional (com limite de concorrência e parada obrigatória nos `human_gate: true`) que monitora cards elegíveis no Plane e coordena ondas Dev → QA sem intervenção manual a cada transição.
+- [ ] **Modo de orquestração assistida contínua (`devos autopilot` — a avaliar no futuro):**
+  - Loop opcional (com limite de concorrência e parada obrigatória nos `human_gate: true`) que monitora cards elegíveis no tracker e coordena ondas Dev → QA sem intervenção manual a cada transição.
 - [ ] **Empacotamento e versionamento semântico:**
-  - Distribuição limpa do CLI (ex.: `pyproject.toml` / `pipx` / `uv tool`), releases versionadas e `CHANGELOG.md`.
+  - Distribuição limpa do CLI (`pyproject.toml` / `pipx` / `uv tool`), releases versionadas e `CHANGELOG.md`.
 
 ---
 
 ## Anti-Escopo (O que o `herdr-dev-os` NÃO quer ser)
 
-- **Não é um novo CLI de agente de IA:** orquestra harnesses existentes (`cursor-agent`, `agy`, `opencode`, `claude`, `codex`, `kiro-cli`, etc.) via Herdr.
-- **Não substitui o Plane como interface de gestão:** o Plane continua sendo o quadro visual e o registro oficial do trabalho.
-- **Não é automação cega sem supervisão:** Human-in-the-Loop nos gates de negócio, arquitetura e merge é uma característica central, não uma limitação temporária.
-- **Não exige infraestrutura pesada:** deve continuar rodando confortavelmente na máquina local de desenvolvimento.
+- **Não é um novo CLI de agente de IA:** orquestra harnesses existentes (`agy`, `cursor`, `opencode`, `claude`, `codex`, `kiro-cli`, etc.) via Herdr.
+- **Não substitui o issue tracker ou a wiki como interface de gestão:** Plane, Jira, Confluence ou GitHub continuam sendo o quadro visual e o registro oficial do trabalho.
+- **Não é automação cega sem supervisão:** Human-in-the-Loop nos gates configurados de negócio, arquitetura e merge é uma característica central, não uma limitação temporária.
+- **Não é a plataforma Enterprise standalone:** interface web própria para gestão multi-projeto, provisionamento/orquestração de microVMs dedicadas como sandbox de agentes, pool de assinaturas e governança corporativa de custos pertencem a um **projeto standalone futuro separado** — o `herdr-dev-os` fornece a base local, os contratos composáveis (`--json`/adapters) e o campo de prova dos fluxos sem misturar propósitos.
+- **Não arrasta compatibilidade legada indefinidamente:** evoluções de contrato migram os projetos registrados via `install.sh` / `devos upgrade` e removem o código obsoleto.
 
 ---
 
 ## Manutenção deste Roadmap
 
 - Cada fase concluída gera uma tag/marco e atualiza a seção **Onde Estamos**.
-- Aprendizados recorrentes de retrospectivas reais (salvos no `ai-memory`) alimentam diretamente a priorização das próximas fases.
+- **Laboratório contínuo:** no desenvolvimento deste próprio repositório, operamos de forma enxuta (piloto + subagentes no Herdr conforme `HERDR.md`), experimentando fluxos novos e graduando para o `herdr-dev-os` apenas o que comprovar valor prático.
+- Aprendizados recorrentes de sprints reais (salvos no `ai-memory`) alimentam diretamente a priorização das próximas fases.

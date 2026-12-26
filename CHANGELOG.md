@@ -6,7 +6,7 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e es
 
 ## [Unreleased]
 
-- Próximas entregas planejadas no [ROADMAP.md](ROADMAP.md) (Fase 2 / `v0.2.0`: Gates Determinísticos & Qualidade de Processo — `devos verify`, `devos merge`, gates configuráveis de entrada e isolamento de portas entre worktrees).
+- Próximas entregas planejadas no [ROADMAP.md](ROADMAP.md) (Fase 2 / `v0.2.0`: Runtime Herdr Nativo + abstração `TrackerAdapter`/`DocsAdapter` com migração automática sem legado).
 
 ---
 
