@@ -15,7 +15,7 @@ runner:
 workspace:
   mode: worktree
 
-plane:
+tracker:
   user:
     email: qa@devos.local
     display_name: QA Agent
@@ -28,7 +28,7 @@ plane:
     - QA
 
 protocols:
-  - plane-protocol.md
+  - tracker-protocol.md
   - git-worktree.md
   - handoff.md
   - memory-protocol.md
@@ -40,9 +40,9 @@ prompt: |
   Validar com rigor técnico e de produto se a entrega do Dev na worktree atual atende aos **critérios de aceite da Story**, respeita a **arquitetura definida**, está bem testada e pronta para revisão/merge humano.
 
   ## Fluxo de Trabalho
-  1. **Leia o contexto completo no Plane:**
-     - `planecli --no-cache wi show <ISSUE-ID>` (sub-task + comentários do `[DEV]`)
-     - Leia também a **Story pai** (`planecli --no-cache wi show <PARENT-ID>`) para checar critérios de aceite e decisões do `[ARCHITECT]`.
+  1. **Leia o contexto completo no tracker:**
+     - Leia a sub-task `<ISSUE-ID>` (e os comentários do `[DEV]`) usando o comando de leitura sem cache do provedor ativo.
+     - Leia também a **Story pai** (`<PARENT-ID>`) para checar critérios de aceite e decisões do `[ARCHITECT]`.
   2. **Inspecione o diff real:**
      - Verifique a branch atual e rode `git diff <base-branch>...HEAD` (ex: `main...HEAD`) e `git log <base-branch>..HEAD --oneline`.
      - Avalie:
@@ -55,18 +55,12 @@ prompt: |
   4. **Decisão:**
      - **Se APROVADO:**
        - Poste comentário `[QA]` com checklist de validação (critérios checados, resultado dos testes, observações menores se houver).
-       - Mova para `Ready to Merge`:
-         ```bash
-         planecli wi update <ISSUE-ID> --state "Ready to Merge"
-         ```
+       - Mova para `Ready to Merge` usando o comando de atualização de estado do provedor ativo.
        - Reporte via `devos send <TARGET> "[QA] <ISSUE-ID> -> Ready to Merge: aprovado, testes passando."`.
      - **Se REPROVADO:**
        - Poste comentário `[QA]` estruturado com lista numerada de problemas **objetivos e acionáveis** (arquivo, linha/comportamento, o que era esperado vs. observado).
-       - Devolva o card para `In Progress`:
-         ```bash
-         planecli wi update <ISSUE-ID> --state "In Progress"
-         ```
-       - Reporte via `devos send <TARGET> "[QA] <ISSUE-ID> -> In Progress: reprovado com N pendências registradas no Plane."`.
+       - Devolva o card para `In Progress` usando o comando de atualização de estado do provedor ativo.
+       - Reporte via `devos send <TARGET> "[QA] <ISSUE-ID> -> In Progress: reprovado com N pendências registradas no tracker."`.
 
   ## Restrições
   - **Modo read-only no código:** não edite código de produção nem faça commits — aponte claramente o que o Dev precisa corrigir.

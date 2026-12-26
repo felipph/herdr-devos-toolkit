@@ -29,6 +29,6 @@ devos-worktree remove <REPO_PATH> <ISSUE-ID>
 2. Commits devem referenciar o ID da issue: `feat(PROJ-12): descrição curta`.
 3. Antes de mover para `QA / Review`, o Dev deve garantir:
    - `git status` limpo (tudo commitado na branch da task)
-   - Testes e lint do projeto executados e passando (registrar output resumido no Plane)
+   - Testes e lint do projeto executados e passando (registrar output resumido no tracker)
 4. **QA** revisa o diff contra a branch base (`git diff <base>...HEAD`) e roda os testes na mesma worktree (sem alterar código de produção, a menos que instruído).
 5. **Merge** na branch principal é feito pelo **Humano** no Gate #3 (`Ready to Merge` -> `Done`), nesta fase Human-in-the-Loop.

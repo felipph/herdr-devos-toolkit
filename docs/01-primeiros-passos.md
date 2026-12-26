@@ -53,24 +53,24 @@ planecli project ls
 > **Por que `~/.plane_api` e não só `.bashrc`?**
 > Terminais abertos em background pelo Herdr nem sempre carregam `.bashrc` interativo. Salvar em `~/.plane_api` (`chmod 600`) garante que `planecli` funcione em qualquer terminal.
 
-### 3.2. Configurar credenciais dos agentes (`devos plane auth`)
+### 3.2. Configurar credenciais dos agentes (`devos tracker auth`)
 
-Os tokens ficam armazenados em `secrets/plane-tokens/instances/<instance_key>/` (`chmod 600`), isolados por URL e workspace:
+Os tokens ficam armazenados em `secrets/plane-tokens/instances/<instance_key>/by-email/` (`chmod 600`), isolados por URL e workspace:
 
 ```bash
 # Opção A (mais rápida): 1 token padrão/serviço para todos os agentes deste workspace
-printf '%s\n' "$PLANE_API_TOKEN" | devos plane auth set --default --token-stdin --check
+printf '%s\n' "$PLANE_API_TOKEN" | devos tracker auth set --default --token-stdin --check
 
-# Opção B (identidade individual): 1 token por agente (com usuário/PAT próprio no Plane)
-printf '%s\n' "$PO_TOKEN"  | devos plane auth set po  --email po@sua-org.com  --token-stdin --check
-printf '%s\n' "$DEV_TOKEN" | devos plane auth set dev --email dev@sua-org.com --token-stdin --check
+# Opção B (identidade individual): 1 token por agente (com usuário/PAT próprio no tracker)
+printf '%s\n' "$PO_TOKEN"  | devos tracker auth set po  --email po@sua-org.com  --token-stdin --check
+printf '%s\n' "$DEV_TOKEN" | devos tracker auth set dev --email dev@sua-org.com --token-stdin --check
 
 # Conferir status e validar ao vivo na API
-devos plane auth status
-devos plane auth check
+devos tracker auth status
+devos tracker auth check
 ```
 
-> Se um projeto usar outro servidor ou workspace diferente de `~/.plane_api`, basta informar `--base-url` e `--workspace` no `devos init` (ou no `devos plane auth set`).
+> Se um projeto usar outro servidor ou workspace diferente de `~/.plane_api`, basta informar `--base-url` e `--workspace` no `devos init` (ou no `devos tracker auth set`).
 
 ---
 
@@ -95,32 +95,39 @@ Sempre que começar ou conectar um projeto (ex: `meu-sistema`):
 planecli project create "Meu Sistema" -i "SYS" -d "Descrição curta do projeto"
 
 # 2. Dentro do repositório git do projeto, inicialize a estrutura .devos/
-#    - Se o projeto já existir no Plane, o init importa o fluxo atual em .devos/plane.yaml
-#    - Se já existir .devos.toml legado, ele é migrado automaticamente para .devos/config.toml
+#    - Se o projeto já existir no tracker, o init importa o fluxo atual em .devos/tracker.yaml
+#    - Projetos anteriores (.devos/plane.yaml ou .devos.toml) são migrados automaticamente
 #    - Use --playbook (repetível) para copiar playbooks do catálogo para .devos/playbooks/
 cd /caminho/do/meu-sistema
 devos init -p "Meu Sistema" \
+  --provider plane \
   --base-url "https://api.plane.so" \
   --workspace "minha-org" \
+  --docs-provider repo-markdown \
+  --docs-dir docs \
   --base-branch main \
   --test-cmd "npm test" \
   --lint-cmd "npm run lint" \
   --build-cmd "npm run build" \
-  --sync-plane
+  --sync-tracker
 
 # 3. Configure/valide as credenciais dos agentes para este projeto/workspace
-printf '%s\n' "$PLANE_API_TOKEN" | devos plane auth set --default --token-stdin --check
-devos plane auth check
+printf '%s\n' "$PLANE_API_TOKEN" | devos tracker auth set --default --token-stdin --check
+devos tracker auth check
 
-# 4. Valide toda a configuração do projeto (agentes, triggers, tokens, skills, Plane remoto, .ai-memory.toml)
+# 4. Inspecione o fluxo e teste os adapters (tracker + docs)
+devos tracker show
+devos docs ls
+
+# 5. Valide toda a configuração do projeto (agentes, triggers, tokens, skills, tracker, docs, .ai-memory.toml)
 devos doctor
 
-# 5. Commite a configuração na main (note que .devos/templates/ já é gitignored)
+# 6. Commite a configuração na main (note que .devos/templates/ já é gitignored)
 git add .devos .ai-memory.toml
 git commit -m "chore: configure herdr-dev-os (.devos/) and ai-memory"
 ```
 
-> **Pronto!** O projeto agora possui sua configuração isolada em `.devos/` (`config.toml`, `agents/`, `plane.yaml`, `skills.yaml`, `playbooks/`), `.ai-memory.toml` criado automaticamente para evitar fragmentação entre worktrees e integração multi-workspace pronta para o Plane remoto.
+> **Pronto!** O projeto agora possui sua configuração isolada em `.devos/` (`config.toml`, `agents/`, `tracker.yaml`, `skills.yaml`, `playbooks/`), `.ai-memory.toml` criado automaticamente para evitar fragmentação entre worktrees e integração multi-workspace pronta para o tracker e docs remotos.
 
 **Próximo passo:** [Tutorial 02 — Operando uma Sprint Completa](02-operando-uma-sprint.md).
 

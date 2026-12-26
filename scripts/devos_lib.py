@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Core library for herdr-dev-os: per-project config, migration, agents, Plane structure, and skills."""
+"""Core library for herdr-dev-os: per-project config, migration, agents, tracker/docs adapters and skills."""
 
 from __future__ import annotations
 
@@ -20,55 +20,23 @@ from typing import Any
 
 import yaml
 
+_SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
 
-def sanitize_slug(raw: str) -> str:
-    slug = re.sub(r"[^a-z0-9]+", "-", raw.strip().lower()).strip("-")
-    return slug or "project"
+import docs_adapter  # noqa: E402
+import tracker_adapter  # noqa: E402
+from tracker_adapter import (  # noqa: E402,F401  (re-exported for external importers)
+    GROUP_ORDER,
+    compute_instance_key,
+    norm_color,
+    read_plane_api_rc,
+    sanitize_email_key,
+    sanitize_slug,
+)
 
-
-def sanitize_email_key(email: str) -> str:
-    return re.sub(r"[^a-z0-9._-]+", "_", email.strip().lower()).strip("_") or "agent"
-
-
-def read_plane_api_rc() -> dict[str, str]:
-    """Read ~/.plane_api key=value settings (base_url, workspace, api_key)."""
-    rc_path = Path.home() / ".plane_api"
-    if not rc_path.is_file():
-        return {}
-    out: dict[str, str] = {}
-    try:
-        for raw_line in rc_path.read_text(encoding="utf-8").splitlines():
-            line = raw_line.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            k, v = line.split("=", 1)
-            key = k.strip()
-            if key.startswith("export "):
-                key = key[7:].strip()
-            if key not in ("base_url", "workspace", "api_key"):
-                continue
-            val = v.strip()
-            if len(val) >= 2 and ((val[0] == val[-1] == '"') or (val[0] == val[-1] == "'")):
-                val = val[1:-1].strip()
-            if key == "base_url":
-                val = val.rstrip("/")
-            if val:
-                out[key] = val
-    except OSError:
-        return {}
-    return out
-
-
-def compute_plane_instance_key(base_url: str, workspace: str) -> str:
-    """Compute a filesystem-safe instance key from Plane base_url and workspace."""
-    raw_url = str(base_url or "").strip().lower()
-    raw_url = re.sub(r"^https?://", "", raw_url).rstrip("/")
-    host_slug = re.sub(r"[^a-z0-9._-]+", "-", raw_url).strip("-") if raw_url else ""
-    ws_raw = str(workspace or "").strip()
-    ws_slug = sanitize_slug(ws_raw) if ws_raw else ""
-    if host_slug and ws_slug:
-        return f"{host_slug}__{ws_slug}"
-    return host_slug or ws_slug or "default"
+# Backwards-compatible import alias for external modules.
+compute_plane_instance_key = compute_instance_key
 
 
 def state_dir() -> Path:
@@ -176,7 +144,7 @@ class ProjectContext:
     devos_dir: Path | None
     config_path: Path | None
     agents_dir: Path
-    plane_yaml_path: Path
+    tracker_yaml_path: Path
     skills_yaml_path: Path
     local_skills_dir: Path
     templates_dir: Path
@@ -185,14 +153,24 @@ class ProjectContext:
     playbooks_dirs: list[Path] = field(default_factory=list)
     config: dict[str, Any] = field(default_factory=dict)
 
+    # -- tracker --------------------------------------------------------------
     @property
-    def plane_project(self) -> str:
-        val = str((self.config.get("plane") or {}).get("project") or "").strip()
+    def tracker_config(self) -> dict[str, Any]:
+        val = self.config.get("tracker")
+        return val if isinstance(val, dict) else {}
+
+    @property
+    def tracker_provider(self) -> str:
+        return str(self.tracker_config.get("provider") or "plane").strip().lower()
+
+    @property
+    def tracker_project(self) -> str:
+        val = str(self.tracker_config.get("project") or "").strip()
         if val:
             return val
-        if self.plane_yaml_path.is_file():
+        if self.tracker_yaml_path.is_file():
             try:
-                data = yaml.safe_load(self.plane_yaml_path.read_text(encoding="utf-8")) or {}
+                data = yaml.safe_load(self.tracker_yaml_path.read_text(encoding="utf-8")) or {}
                 if isinstance(data, dict):
                     return str(data.get("project") or "").strip()
             except Exception:
@@ -200,43 +178,53 @@ class ProjectContext:
         return ""
 
     @property
-    def plane_base_url(self) -> str:
-        return str((self.config.get("plane") or {}).get("base_url") or "").strip().rstrip("/")
+    def tracker_base_url(self) -> str:
+        return str(self.tracker_config.get("base_url") or "").strip().rstrip("/")
 
     @property
-    def plane_workspace(self) -> str:
-        return str((self.config.get("plane") or {}).get("workspace") or "").strip()
+    def tracker_workspace(self) -> str:
+        return str(self.tracker_config.get("workspace") or "").strip()
+
+    def _tracker_connection(self) -> dict[str, Any]:
+        """Connection info from the active TrackerAdapter ({} for providers not yet implemented)."""
+        try:
+            adapter = tracker_adapter.get_tracker_adapter(self, provider_override=self.tracker_provider)
+            info = adapter.connection_info()
+            return info if isinstance(info, dict) else {}
+        except (NotImplementedError, ValueError):
+            return {}
 
     @property
-    def effective_plane_base_url(self) -> str:
-        for candidate in (
-            os.environ.get("DEVOS_PLANE_BASE_URL", ""),
-            self.plane_base_url,
-            os.environ.get("PLANE_BASE_URL", ""),
-            read_plane_api_rc().get("base_url", ""),
-        ):
-            val = str(candidate or "").strip().rstrip("/")
-            if val:
-                return val
-        return ""
+    def effective_tracker_base_url(self) -> str:
+        info = self._tracker_connection()
+        if info:
+            return str(info.get("base_url") or "").strip()
+        return self.tracker_base_url
 
     @property
-    def effective_plane_workspace(self) -> str:
-        for candidate in (
-            os.environ.get("DEVOS_PLANE_WORKSPACE", ""),
-            self.plane_workspace,
-            os.environ.get("PLANE_WORKSPACE", ""),
-            read_plane_api_rc().get("workspace", ""),
-        ):
-            val = str(candidate or "").strip()
-            if val:
-                return val
-        return ""
+    def effective_tracker_workspace(self) -> str:
+        info = self._tracker_connection()
+        if info:
+            return str(info.get("workspace") or "").strip()
+        return self.tracker_workspace
 
     @property
-    def plane_instance_key(self) -> str:
-        return compute_plane_instance_key(self.effective_plane_base_url, self.effective_plane_workspace)
+    def tracker_instance_key(self) -> str:
+        info = self._tracker_connection()
+        if info and info.get("instance_key"):
+            return str(info["instance_key"])
+        return compute_instance_key(self.tracker_base_url, self.tracker_workspace)
 
+    # -- docs -----------------------------------------------------------------
+    @property
+    def docs_provider(self) -> str:
+        return str((self.config.get("docs") or {}).get("provider") or "repo-markdown").strip().lower()
+
+    @property
+    def docs_dir(self) -> str:
+        return str((self.config.get("docs") or {}).get("dir") or "docs").strip() or "docs"
+
+    # -- git ------------------------------------------------------------------
     @property
     def base_branch(self) -> str:
         return str((self.config.get("git") or {}).get("base_branch") or "").strip()
@@ -255,20 +243,36 @@ class ProjectContext:
             "devos_dir": str(self.devos_dir) if self.devos_dir else "",
             "config_path": str(self.config_path) if self.config_path else "",
             "agents_dir": str(self.agents_dir),
-            "plane_yaml_path": str(self.plane_yaml_path),
+            "tracker_yaml_path": str(self.tracker_yaml_path),
             "skills_yaml_path": str(self.skills_yaml_path),
             "local_skills_dir": str(self.local_skills_dir),
             "playbooks_dir": str(self.playbooks_dirs[0]) if self.playbooks_dirs else "",
             "templates_dir": str(self.templates_dir),
             "template_prefix": self.template_prefix,
-            "plane_project": self.plane_project,
-            "plane_base_url": self.plane_base_url,
-            "plane_workspace": self.plane_workspace,
-            "effective_plane_base_url": self.effective_plane_base_url,
-            "effective_plane_workspace": self.effective_plane_workspace,
-            "plane_instance_key": self.plane_instance_key,
+            "tracker_provider": self.tracker_provider,
+            "tracker_project": self.tracker_project,
+            "tracker_base_url": self.tracker_base_url,
+            "tracker_workspace": self.tracker_workspace,
+            "effective_tracker_base_url": self.effective_tracker_base_url,
+            "effective_tracker_workspace": self.effective_tracker_workspace,
+            "tracker_instance_key": self.tracker_instance_key,
+            "docs_provider": self.docs_provider,
+            "docs_dir": self.docs_dir,
             "base_branch": self.base_branch,
         }
+
+
+def get_tracker(ctx: ProjectContext) -> tracker_adapter.TrackerAdapter:
+    """Return the TrackerAdapter for ``ctx`` (raises NotImplementedError/ValueError for unsupported providers)."""
+    adapter = tracker_adapter.get_tracker_adapter(ctx, provider_override=ctx.tracker_provider)
+    adapter.infer_email_fn = lambda agent_name, base_agent: _infer_agent_email(  # type: ignore[attr-defined]
+        ctx, agent_name=agent_name, base_agent=base_agent
+    )
+    return adapter
+
+
+def get_docs(ctx: ProjectContext) -> docs_adapter.DocsAdapter:
+    return docs_adapter.get_docs_adapter(ctx, provider_override=ctx.docs_provider)
 
 
 def load_toml_file(path: Path | None) -> dict[str, Any]:
@@ -308,8 +312,8 @@ def resolve_project_context(
     if has_devos_dir and devos_dir:
         proj_agents = devos_dir / "agents"
         agents_dir = proj_agents if proj_agents.is_dir() else (home / "agents")
-        proj_plane = devos_dir / "plane.yaml"
-        plane_yaml_path = proj_plane if proj_plane.is_file() else (home / "defaults" / "plane.yaml")
+        proj_tracker = devos_dir / "tracker.yaml"
+        tracker_yaml_path = proj_tracker if proj_tracker.is_file() else (home / "defaults" / "tracker.yaml")
         proj_skills_yaml = devos_dir / "skills.yaml"
         skills_yaml_path = proj_skills_yaml if proj_skills_yaml.is_file() else (home / "defaults" / "skills.yaml")
         local_skills_dir = devos_dir / "skills"
@@ -319,7 +323,7 @@ def resolve_project_context(
         playbooks_dirs = [devos_dir / "playbooks", home / "playbooks"]
     else:
         agents_dir = home / "agents"
-        plane_yaml_path = home / "defaults" / "plane.yaml"
+        tracker_yaml_path = home / "defaults" / "tracker.yaml"
         skills_yaml_path = home / "defaults" / "skills.yaml"
         local_skills_dir = home / "skills"
         templates_dir = home / "templates"
@@ -336,7 +340,7 @@ def resolve_project_context(
         devos_dir=devos_dir if has_devos_dir else None,
         config_path=config_path,
         agents_dir=agents_dir,
-        plane_yaml_path=plane_yaml_path,
+        tracker_yaml_path=tracker_yaml_path,
         skills_yaml_path=skills_yaml_path,
         local_skills_dir=local_skills_dir,
         templates_dir=templates_dir,
@@ -386,8 +390,8 @@ def dump_toml(data: dict[str, Any]) -> str:
     return "\n".join(lines).lstrip("\n") + "\n"
 
 
-def load_plane_spec(ctx: ProjectContext) -> dict[str, Any]:
-    path = ctx.plane_yaml_path
+def load_tracker_spec(ctx: ProjectContext) -> dict[str, Any]:
+    path = ctx.tracker_yaml_path
     if not path.is_file():
         return {}
     data = yaml.safe_load(path.read_text(encoding="utf-8"))
@@ -398,7 +402,7 @@ NON_CODE_LABELS = {"retro", "retrospective", "retrospectiva", "doc", "docs", "do
 TERMINAL_STATE_NAMES = {"done", "completed", "cancelled", "canceled"}
 
 
-def check_plane_gate(
+def check_tracker_gate(
     ctx: ProjectContext,
     state_name: str,
     labels: list[str] | None = None,
@@ -411,7 +415,7 @@ def check_plane_gate(
                 f"Card possui label '{clean}' (documento/retrospectiva); despacho automático bloqueado.",
             )
 
-    spec = load_plane_spec(ctx)
+    spec = load_tracker_spec(ctx)
     target = state_name.strip().lower()
     for st in spec.get("states") or []:
         if not isinstance(st, dict):
@@ -428,7 +432,7 @@ def check_plane_gate(
             if st.get("human_gate"):
                 msg = str(
                     st.get("gate_message")
-                    or f"Card está em '{name}' (Gate Humano configurado em .devos/plane.yaml)."
+                    or f"Card está em '{name}' (Gate Humano configurado em .devos/tracker.yaml)."
                 ).strip()
                 return True, msg
             return False, ""
@@ -676,11 +680,12 @@ def sync_repo_skills(ctx: ProjectContext, target_repo_dir: Path | None = None) -
     return {"synced": sorted(synced), "missing": missing, "dest": str(dest_dir), "skipped": False}
 
 
-def render_plane_protocol_section(ctx: ProjectContext) -> str:
-    spec = load_plane_spec(ctx)
+def render_tracker_protocol_section(ctx: ProjectContext) -> str:
+    spec = load_tracker_spec(ctx)
     if not spec:
         return ""
-    proj_name = ctx.plane_project or str(spec.get("project") or "<PROJECT>").strip() or "<PROJECT>"
+    proj_name = ctx.tracker_project or str(spec.get("project") or "<PROJECT>").strip() or "<PROJECT>"
+    provider = str(spec.get("provider") or ctx.tracker_provider or "plane").strip()
     states = spec.get("states") or []
     labels = spec.get("labels") or []
     modules = spec.get("modules") or []
@@ -688,7 +693,7 @@ def render_plane_protocol_section(ctx: ProjectContext) -> str:
     fields = spec.get("fields") or {}
 
     lines: list[str] = [
-        f"## Estrutura do Plane para este Projeto (`{proj_name}`)",
+        f"## Estrutura do Tracker ({provider}) para este Projeto (`{proj_name}`)",
         "",
     ]
 
@@ -952,9 +957,10 @@ def load_agents(ctx: ProjectContext, include_disabled: bool = False) -> list[dic
             fb_submit = str(fb.get("submit") or fb_submit).strip()
             fb_stop = str(fb.get("stop") or fb_stop).strip()
 
-        puser = (cfg.get("plane") or {}).get("user") or {}
-        email = str(puser.get("email") or f"{name}@devos.local").strip()
-        triggers = [str(t).strip() for t in ((cfg.get("plane") or {}).get("triggers") or []) if str(t).strip()]
+        tcfg = cfg.get("tracker") if isinstance(cfg.get("tracker"), dict) else {}
+        tuser = tcfg.get("user") if isinstance(tcfg.get("user"), dict) else {}
+        email = str(tuser.get("email") or f"{name}@devos.local").strip()
+        triggers = [str(t).strip() for t in (tcfg.get("triggers") or []) if str(t).strip()]
 
         agents.append(
             {
@@ -977,12 +983,12 @@ def load_agents(ctx: ProjectContext, include_disabled: bool = False) -> list[dic
                 "fallback_ready": fb_ready,
                 "fallback_submit": fb_submit,
                 "fallback_stop": fb_stop,
-                "plane_user": {
+                "tracker_user": {
                     "email": email,
-                    "display_name": str(puser.get("display_name") or f"{name.upper()} Agent").strip(),
-                    "first_name": str(puser.get("first_name") or name.capitalize()).strip(),
-                    "last_name": str(puser.get("last_name") or "Agent").strip(),
-                    "role": int(puser.get("role") or 15),
+                    "display_name": str(tuser.get("display_name") or f"{name.upper()} Agent").strip(),
+                    "first_name": str(tuser.get("first_name") or name.capitalize()).strip(),
+                    "last_name": str(tuser.get("last_name") or "Agent").strip(),
+                    "role": int(tuser.get("role") or 15),
                 },
                 "triggers": triggers,
                 "raw": cfg,
@@ -1034,7 +1040,8 @@ def compile_templates(ctx: ProjectContext, verbose: bool = True) -> dict[str, An
     for old in list(templates_dir.glob("*.md")) + list(templates_dir.glob("*.meta.json")):
         old.unlink()
 
-    plane_section = render_plane_protocol_section(ctx)
+    tracker_section = render_tracker_protocol_section(ctx)
+    tracker_commands = _tracker_protocol_commands(ctx)
     agents = load_agents(ctx, include_disabled=True)
 
     compiled: list[str] = []
@@ -1047,7 +1054,7 @@ def compile_templates(ctx: ProjectContext, verbose: bool = True) -> dict[str, An
         model: str,
         model_flag: str,
         ws_mode: str,
-        plane_email: str,
+        tracker_email: str,
         description: str,
         ready: str,
         submit: str,
@@ -1061,7 +1068,7 @@ def compile_templates(ctx: ProjectContext, verbose: bool = True) -> dict[str, An
             exec_parts = ["devos-agent-exec", f"{role}-fallback"]
         elif is_strong:
             exec_parts = ["devos-agent-exec", f"{role}-strong"]
-        exec_parts += ["--ws-mode", ws_mode, "--plane-email", plane_email]
+        exec_parts += ["--ws-mode", ws_mode, "--tracker-email", tracker_email]
         if model:
             exec_parts += ["--default-model", model, "--model-flag", model_flag]
         exec_parts += ["--", command]
@@ -1092,7 +1099,7 @@ def compile_templates(ctx: ProjectContext, verbose: bool = True) -> dict[str, An
             "model": model,
             "model_flag": model_flag,
             "ws_mode": ws_mode,
-            "plane_email": plane_email,
+            "tracker_email": tracker_email,
             "ready": ready or "quiet",
             "submit": submit,
             "stop": stop,
@@ -1129,22 +1136,24 @@ def compile_templates(ctx: ProjectContext, verbose: bool = True) -> dict[str, An
         cfg = ag["raw"]
         protocols = cfg.get("protocols") or []
         proto_sections: list[str] = []
-        has_plane_proto = False
+        has_tracker_proto = False
         for p in protocols:
             content = _read_protocol(ctx, str(p))
             if content is None:
                 print(f"  [aviso] {ag['path']}: protocolo não encontrado: {p}", file=sys.stderr)
                 continue
-            if str(p) == "plane-protocol.md":
-                has_plane_proto = True
-                if "{{PLANE_STRUCTURE}}" in content:
-                    content = content.replace("{{PLANE_STRUCTURE}}", plane_section)
-                elif plane_section:
-                    content = content + "\n\n" + plane_section
+            if str(p) == "tracker-protocol.md":
+                has_tracker_proto = True
+                if "{{TRACKER_STRUCTURE}}" in content:
+                    content = content.replace("{{TRACKER_STRUCTURE}}", tracker_section)
+                elif tracker_section:
+                    content = content + "\n\n" + tracker_section
+                if "{{TRACKER_COMMANDS}}" in content:
+                    content = content.replace("{{TRACKER_COMMANDS}}", tracker_commands)
             proto_sections.append(content)
 
-        if not has_plane_proto and plane_section:
-            proto_sections.append(plane_section)
+        if not has_tracker_proto and tracker_section:
+            proto_sections.append(tracker_section)
 
         resolved_skills, missing_skills = resolve_agent_skills(ctx, name, cfg)
         for ms in missing_skills:
@@ -1167,7 +1176,8 @@ def compile_templates(ctx: ProjectContext, verbose: bool = True) -> dict[str, An
             "{{DEVOS_DIR}}": str(ctx.devos_dir or ctx.devos_home),
             "{{AGENTS_DIR}}": str(ctx.agents_dir),
             "{{PLAYBOOKS_DIR}}": playbooks_dir_str,
-            "{{PLANE_PROJECT}}": ctx.plane_project or "<PROJECT>",
+            "{{TRACKER_PROJECT}}": ctx.tracker_project or "<PROJECT>",
+            "{{TRACKER_PROVIDER}}": ctx.tracker_provider,
         }
         for k, v in replacements.items():
             prompt = prompt.replace(k, v)
@@ -1183,7 +1193,7 @@ def compile_templates(ctx: ProjectContext, verbose: bool = True) -> dict[str, An
         body = "\n\n---\n\n".join(p for p in body_parts if p)
 
         tpl_main = ctx.template_name(name)
-        email = ag["plane_user"]["email"]
+        email = ag["tracker_user"]["email"]
         emit(
             tpl_main,
             name,
@@ -1257,46 +1267,6 @@ def compile_templates(ctx: ProjectContext, verbose: bool = True) -> dict[str, An
     return {"compiled": compiled, "skills_sync": sync_res}
 
 
-GROUP_ORDER = {
-    "triage": 0,
-    "backlog": 1,
-    "unstarted": 2,
-    "started": 3,
-    "completed": 4,
-    "cancelled": 5,
-}
-
-
-def _norm_color(val: Any) -> str:
-    s = str(val or "").strip()
-    if not s:
-        return ""
-    if not s.startswith("#") and re.match(r"^[0-9a-fA-F]{6}$", s):
-        s = "#" + s
-    return s.upper()
-
-
-def _plane_tokens_base_dir(ctx: ProjectContext) -> Path:
-    return ctx.devos_home / "secrets" / "plane-tokens"
-
-
-def _ensure_private_dir(path: Path) -> None:
-    path.mkdir(parents=True, exist_ok=True)
-    try:
-        os.chmod(path, 0o700)
-    except OSError:
-        pass
-
-
-def _read_token_file(path: Path) -> str:
-    if not path.is_file():
-        return ""
-    try:
-        return path.read_text(encoding="utf-8").strip()
-    except OSError:
-        return ""
-
-
 def _infer_agent_email(
     ctx: ProjectContext,
     agent_name: str = "",
@@ -1311,7 +1281,7 @@ def _infer_agent_email(
     for cand in candidates:
         ag = by_name.get(cand.lower())
         if ag:
-            return ag["name"], ag["plane_user"]["email"]
+            return ag["name"], ag["tracker_user"]["email"]
         stripped = cand
         if ctx.template_prefix and stripped.startswith(ctx.template_prefix):
             stripped = stripped[len(ctx.template_prefix) :]
@@ -1321,140 +1291,39 @@ def _infer_agent_email(
                 break
         ag = by_name.get(stripped.lower())
         if ag:
-            return ag["name"], ag["plane_user"]["email"]
+            return ag["name"], ag["tracker_user"]["email"]
     return (base_agent or agent_name).strip(), ""
 
 
-def resolve_plane_env(
+def resolve_tracker_env(
     ctx: ProjectContext,
     agent_name: str = "",
     base_agent: str = "",
-    plane_email: str = "",
+    email: str = "",
     base_url_override: str = "",
     workspace_override: str = "",
 ) -> dict[str, Any]:
-    """Resolve effective Plane base_url, workspace, instance_key and API token."""
-    base_url = (
-        base_url_override.strip().rstrip("/")
-        if base_url_override.strip()
-        else ctx.effective_plane_base_url
-    )
-    workspace = (
-        workspace_override.strip()
-        if workspace_override.strip()
-        else ctx.effective_plane_workspace
-    )
-    instance_key = compute_plane_instance_key(base_url, workspace)
-
-    resolved_agent = (base_agent or agent_name).strip()
-    email = plane_email.strip()
-    if (agent_name.strip() or base_agent.strip()) and not email:
-        inferred_agent, inferred_email = _infer_agent_email(
-            ctx, agent_name=agent_name, base_agent=base_agent
-        )
-        if inferred_agent:
-            resolved_agent = inferred_agent
-        email = inferred_email
-
-    tokens_dir = _plane_tokens_base_dir(ctx)
-    instance_dir = tokens_dir / "instances" / instance_key
-    email_key = sanitize_email_key(email) if email else ""
-    has_agent_scope = bool(resolved_agent or email_key)
-    explicit_scope = bool(
-        base_url_override.strip()
-        or workspace_override.strip()
-        or ctx.plane_base_url
-        or ctx.plane_workspace
-    )
-    allow_legacy_fallback = (not explicit_scope) or (instance_key == "default")
-
-    candidates: list[tuple[Path, str]] = []
-    if has_agent_scope:
-        if email_key:
-            candidates.append((instance_dir / "by-email" / f"{email_key}.token", "scoped:email"))
-        if resolved_agent:
-            candidates.append((instance_dir / f"{resolved_agent}.token", "scoped:agent"))
-        candidates.append((instance_dir / "_default.token", "scoped:default"))
-        if allow_legacy_fallback:
-            if email_key:
-                candidates.append((tokens_dir / "by-email" / f"{email_key}.token", "legacy:email"))
-            if resolved_agent:
-                candidates.append((tokens_dir / f"{resolved_agent}.token", "legacy:agent"))
-            candidates.append((tokens_dir / "_default.token", "legacy:default"))
-    else:
-        candidates.append((instance_dir / "_default.token", "scoped:default"))
-        if allow_legacy_fallback:
-            candidates.append((tokens_dir / "_default.token", "legacy:default"))
-
-    api_key = ""
-    token_source = "missing"
-    token_file = ""
-    for path, src in candidates:
-        tok = _read_token_file(path)
-        if tok:
-            api_key = tok
-            token_source = src
-            token_file = str(path)
-            break
-
-    if not api_key:
-        env_key = str(os.environ.get("PLANE_API_KEY") or "").strip()
-        if env_key:
-            api_key = env_key
-            token_source = "env"
-        else:
-            rc = read_plane_api_rc()
-            rc_key = rc.get("api_key", "")
-            if rc_key:
-                rc_url = rc.get("base_url", "").strip().rstrip("/")
-                rc_ws = rc.get("workspace", "").strip()
-                url_ok = (not base_url) or (not rc_url) or (rc_url.lower() == base_url.lower())
-                ws_ok = (not workspace) or (not rc_ws) or (rc_ws.lower() == workspace.lower())
-                if url_ok and ws_ok:
-                    api_key = rc_key
-                    token_source = "plane_api"
-                    token_file = str(Path.home() / ".plane_api")
-
-    return {
-        "PLANE_BASE_URL": base_url,
-        "PLANE_WORKSPACE": workspace,
-        "PLANE_API_KEY": api_key,
-        "instance_key": instance_key,
-        "token_source": token_source,
-        "token_file": token_file,
-    }
-
-
-def build_planecli_env(
-    ctx: ProjectContext,
-    api_key: str = "",
-    base_url_override: str = "",
-    workspace_override: str = "",
-    agent_name: str = "",
-    base_agent: str = "",
-    plane_email: str = "",
-) -> dict[str, str]:
-    """Build process environment with resolved Plane base URL, workspace and API key."""
-    env = os.environ.copy()
-    resolved = resolve_plane_env(
-        ctx,
+    """Resolve effective tracker connection + token via the active TrackerAdapter."""
+    return get_tracker(ctx).resolve_env(
         agent_name=agent_name,
         base_agent=base_agent,
-        plane_email=plane_email,
+        email=email,
         base_url_override=base_url_override,
         workspace_override=workspace_override,
     )
-    if resolved["PLANE_BASE_URL"]:
-        env["PLANE_BASE_URL"] = resolved["PLANE_BASE_URL"]
-    if resolved["PLANE_WORKSPACE"]:
-        env["PLANE_WORKSPACE"] = resolved["PLANE_WORKSPACE"]
-    effective_key = api_key.strip() or resolved["PLANE_API_KEY"]
-    if effective_key:
-        env["PLANE_API_KEY"] = effective_key
-    return env
+
+
+def _tracker_protocol_commands(ctx: ProjectContext) -> str:
+    """Fenced block with the active provider's CLI hints (empty when unavailable)."""
+    try:
+        hints = get_tracker(ctx).protocol_hints().strip()
+    except (NotImplementedError, ValueError):
+        return ""
+    return f"```bash\n{hints}\n```" if hints else ""
 
 
 def _docker_plane_running(container: str) -> bool:
+    """Optional local E2E sandbox check (only used by `doctor --sandbox`)."""
     if not shutil.which("docker"):
         return False
     chk = subprocess.run(
@@ -1466,127 +1335,7 @@ def _docker_plane_running(container: str) -> bool:
     return chk.returncode == 0 and chk.stdout.strip() == "true"
 
 
-def fetch_live_plane_state(
-    project: str,
-    env: dict[str, str] | None = None,
-    ctx: ProjectContext | None = None,
-    container: str = "plane-api-1",
-) -> dict[str, Any] | None:
-    """Inspect an existing Plane project 100% via planecli. Returns None if not found."""
-    _ = container  # kept for backwards compatibility with callers; Docker is not used
-    if not project.strip() or not shutil.which("planecli"):
-        return None
-
-    run_env = env if isinstance(env, dict) else (build_planecli_env(ctx) if ctx is not None else None)
-
-    r_proj = subprocess.run(
-        ["planecli", "--no-cache", "project", "show", project, "--json"],
-        capture_output=True,
-        text=True,
-        check=False,
-        env=run_env,
-    )
-    if r_proj.returncode != 0:
-        return None
-    try:
-        proj_info = json.loads(r_proj.stdout)
-        if not isinstance(proj_info, dict) or not (proj_info.get("id") or proj_info.get("name")):
-            return None
-    except Exception:
-        return None
-
-    def _ls_json(resource: str) -> list[dict[str, Any]]:
-        r = subprocess.run(
-            ["planecli", "--no-cache", resource, "ls", "-p", project, "--json"],
-            capture_output=True,
-            text=True,
-            check=False,
-            env=run_env,
-        )
-        if r.returncode != 0:
-            return []
-        try:
-            data = json.loads(r.stdout)
-            if isinstance(data, dict) and isinstance(data.get("results"), list):
-                return [x for x in data["results"] if isinstance(x, dict)]
-            if isinstance(data, list):
-                return [x for x in data if isinstance(x, dict)]
-        except Exception:
-            pass
-        return []
-
-    raw_states = _ls_json("state")
-    raw_labels = _ls_json("label")
-    raw_modules = _ls_json("module")
-
-    states = []
-    for st in raw_states:
-        name = str(st.get("name") or "").strip()
-        if not name:
-            continue
-        states.append(
-            {
-                "id": str(st.get("id") or ""),
-                "name": name,
-                "group": str(st.get("group") or "unstarted").strip().lower(),
-                "color": _norm_color(st.get("color") or "#64748B"),
-                "description": str(st.get("description") or "").strip(),
-                "default": bool(st.get("default", False)),
-                "sequence": float(st.get("sequence") or 0),
-            }
-        )
-    states.sort(key=lambda s: (GROUP_ORDER.get(s["group"], 99), s["sequence"], s["name"].lower()))
-
-    labels = []
-    for lbl in raw_labels:
-        name = str(lbl.get("name") or "").strip()
-        if not name:
-            continue
-        labels.append(
-            {
-                "id": str(lbl.get("id") or ""),
-                "name": name,
-                "color": _norm_color(lbl.get("color") or ""),
-                "description": str(lbl.get("description") or "").strip(),
-            }
-        )
-    labels.sort(key=lambda l: l["name"].lower())
-
-    modules = []
-    for mod in raw_modules:
-        name = str(mod.get("name") or "").strip()
-        if not name:
-            continue
-        modules.append(
-            {
-                "id": str(mod.get("id") or ""),
-                "name": name,
-                "description": str(mod.get("description") or "").strip(),
-            }
-        )
-    modules.sort(key=lambda m: m["name"].lower())
-
-    features: dict[str, Any] = {}
-    if "cycle_view" in proj_info:
-        features["cycles"] = bool(proj_info.get("cycle_view"))
-    if "module_view" in proj_info:
-        features["modules"] = bool(proj_info.get("module_view"))
-    if "estimate" in proj_info:
-        features["estimates"] = {"enabled": bool(proj_info.get("estimate"))}
-
-    return {
-        "project": str(proj_info.get("name") or project).strip(),
-        "identifier": str(proj_info.get("identifier") or "").strip(),
-        "id": str(proj_info.get("id") or "").strip(),
-        "states": states,
-        "labels": labels,
-        "modules": modules,
-        "features": features,
-        "custom_fields": [],
-    }
-
-
-def build_plane_spec_from_live(
+def build_tracker_spec_from_live(
     live: dict[str, Any],
     default_spec: dict[str, Any],
     existing_spec: dict[str, Any] | None = None,
@@ -1680,9 +1429,13 @@ def build_plane_spec_from_live(
     }
 
 
-def _dump_plane_yaml(spec: dict[str, Any], header_comment: str) -> str:
-    body = yaml.safe_dump(spec, sort_keys=False, allow_unicode=True, default_flow_style=False)
-    schema_line = "# yaml-language-server: $schema=./schemas/plane.schema.json"
+def _dump_tracker_yaml(spec: dict[str, Any], header_comment: str, provider: str = "") -> str:
+    payload: dict[str, Any] = {}
+    if provider and "provider" not in spec:
+        payload["provider"] = provider
+    payload.update(spec)
+    body = yaml.safe_dump(payload, sort_keys=False, allow_unicode=True, default_flow_style=False)
+    schema_line = "# yaml-language-server: $schema=./schemas/tracker.schema.json"
     hdr = header_comment.rstrip()
     if "$schema=" not in hdr:
         hdr = f"{schema_line}\n{hdr}" if hdr else schema_line
@@ -1692,7 +1445,7 @@ def _dump_plane_yaml(spec: dict[str, Any], header_comment: str) -> str:
 def _warn_unmatched_agent_triggers(ctx: ProjectContext, quiet: bool = False) -> None:
     if quiet:
         return
-    spec = load_plane_spec(ctx)
+    spec = load_tracker_spec(ctx)
     valid_states = {
         str(s.get("name") or "").strip().lower()
         for s in (spec.get("states") or [])
@@ -1706,10 +1459,125 @@ def _warn_unmatched_agent_triggers(ctx: ProjectContext, quiet: bool = False) -> 
         if bad:
             mismatches.append(f"{ag['name']} ({', '.join(bad)})")
     if mismatches:
-        print("  [aviso] Alguns agentes têm triggers que não existem nos estados importados do Plane:")
+        print("  [aviso] Alguns agentes têm triggers que não existem nos estados importados do tracker:")
         for m in mismatches:
             print(f"    - {m}")
-        print("    Ajuste plane.triggers em .devos/agents/*.yaml conforme o fluxo deste projeto.")
+        print("    Ajuste tracker.triggers em .devos/agents/*.yaml conforme o fluxo deste projeto.")
+
+
+_AGENT_SCHEMA_LINE = "# yaml-language-server: $schema=../schemas/agent.schema.json"
+_TRACKER_SCHEMA_LINE = "# yaml-language-server: $schema=./schemas/tracker.schema.json"
+_LEGACY_AGENT_MARKERS = ("plane-protocol.md", ".devos/plane.yaml", "{{PLANE_PROJECT}}")
+
+
+def _migrate_agent_yaml(path: Path) -> bool:
+    """Migrate a project agent YAML from the legacy `plane:` layout to `tracker:` in place.
+
+    Text-based so comments and project customizations are preserved. Returns True if the file changed.
+    """
+    try:
+        text = path.read_text(encoding="utf-8")
+        cfg = yaml.safe_load(text)
+    except (OSError, yaml.YAMLError):
+        return False
+    if not isinstance(cfg, dict):
+        return False
+
+    legacy_key = "plane" in cfg and "tracker" not in cfg
+    legacy_refs = any(m in text for m in _LEGACY_AGENT_MARKERS) or bool(re.search(r"devos plane\b", text))
+    if not (legacy_key or legacy_refs):
+        return False
+
+    new = text
+    if legacy_key:
+        new = re.sub(r"^plane:(?=\s|$)", "tracker:", new, count=1, flags=re.M)
+    new = new.replace("plane-protocol.md", "tracker-protocol.md")
+    new = new.replace(".devos/plane.yaml", ".devos/tracker.yaml")
+    new = new.replace("{{PLANE_PROJECT}}", "{{TRACKER_PROJECT}}")
+    new = re.sub(r"devos plane (show|apply|pull|diff|auth)\b", r"devos tracker \1", new)
+
+    lines = new.split("\n")
+    if lines and lines[0].lstrip().startswith("# yaml-language-server:") and "$schema=" in lines[0]:
+        lines[0] = _AGENT_SCHEMA_LINE
+    elif "$schema=" not in new:
+        lines.insert(0, _AGENT_SCHEMA_LINE)
+    new = "\n".join(lines)
+
+    try:
+        check = yaml.safe_load(new)
+    except yaml.YAMLError:
+        return False
+    if not isinstance(check, dict) or new == text:
+        return False
+    path.write_text(new, encoding="utf-8")
+    return True
+
+
+def _migrate_plane_yaml(devos_dir: Path) -> bool:
+    """`.devos/plane.yaml` -> `.devos/tracker.yaml` (adds `provider: plane`, new $schema). True if anything changed."""
+    legacy = devos_dir / "plane.yaml"
+    target = devos_dir / "tracker.yaml"
+    if not legacy.is_file():
+        return False
+    if target.is_file():
+        legacy.unlink()
+        return True
+    try:
+        text = legacy.read_text(encoding="utf-8")
+        data = yaml.safe_load(text) or {}
+    except (OSError, yaml.YAMLError):
+        return False
+    if not isinstance(data, dict):
+        return False
+
+    schema_re = re.compile(r"^#\s*yaml-language-server:\s*\$schema=\S*plane\.schema\.json.*$", re.M)
+    if schema_re.search(text):
+        text = schema_re.sub(_TRACKER_SCHEMA_LINE, text, count=1)
+    elif "$schema=" not in text:
+        text = _TRACKER_SCHEMA_LINE + "\n" + text
+    if not re.search(r"^provider\s*:", text, flags=re.M):
+        lines = text.split("\n")
+        idx = 0
+        while idx < len(lines) and (lines[idx].startswith("#") or not lines[idx].strip()):
+            idx += 1
+        lines.insert(idx, "provider: plane")
+        text = "\n".join(lines)
+
+    try:
+        ok = isinstance(yaml.safe_load(text), dict)
+    except yaml.YAMLError:
+        ok = False
+    if not ok:
+        text = _dump_tracker_yaml(data, "", provider="plane")
+    target.write_text(text, encoding="utf-8")
+    legacy.unlink()
+    return True
+
+
+def _migrate_plane_section(cfg: dict[str, Any]) -> bool:
+    """Move `[plane]` into `[tracker]` (provider=plane), preserving existing `[tracker]` values."""
+    if "plane" not in cfg:
+        return False
+    plane = cfg.pop("plane")
+    tracker = dict(cfg.get("tracker") or {}) if isinstance(cfg.get("tracker"), dict) else {}
+    if isinstance(plane, dict):
+        for k, v in plane.items():
+            if k not in tracker or not str(tracker[k]).strip():
+                tracker[k] = v
+    if not str(tracker.get("provider") or "").strip():
+        tracker["provider"] = "plane"
+    cfg["tracker"] = tracker
+    return True
+
+
+def _read_yaml_project(path: Path) -> str:
+    if not path.is_file():
+        return ""
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    except (OSError, yaml.YAMLError):
+        return ""
+    return str(data.get("project") or "").strip() if isinstance(data, dict) else ""
 
 
 def init_or_migrate_project(
@@ -1722,11 +1590,13 @@ def init_or_migrate_project(
     build_cmd: str | None = None,
     playbooks: list[str] | None = None,
     force_overwrite: bool = False,
-    use_default_plane: bool = False,
-    container: str = "plane-api-1",
+    use_default_tracker: bool = False,
     quiet: bool = False,
-    plane_base_url: str | None = None,
-    plane_workspace: str | None = None,
+    tracker_provider: str | None = None,
+    tracker_base_url: str | None = None,
+    tracker_workspace: str | None = None,
+    docs_provider: str | None = None,
+    docs_dir: str | None = None,
 ) -> dict[str, Any]:
     repo_dir = repo_dir.resolve()
     devos_dir = repo_dir / ".devos"
@@ -1735,6 +1605,7 @@ def init_or_migrate_project(
 
     existing_cfg: dict[str, Any] = {}
     migrated_legacy = False
+    migrated_tracker = False
     if new_toml.is_file():
         existing_cfg = load_toml_file(new_toml)
     if legacy_toml.is_file():
@@ -1750,21 +1621,25 @@ def init_or_migrate_project(
                 existing_cfg[sec] = val
         migrated_legacy = True
 
-    plane_sec = dict(existing_cfg.get("plane") or {})
+    # [plane] -> [tracker] (provider = "plane")
+    if _migrate_plane_section(existing_cfg):
+        migrated_tracker = True
+
+    tracker_sec = dict(existing_cfg.get("tracker") or {})
+    docs_sec = dict(existing_cfg.get("docs") or {})
     git_sec = dict(existing_cfg.get("git") or {})
     cmd_sec = dict(existing_cfg.get("commands") or {})
 
-    resolved_project = project_name.strip() or str(plane_sec.get("project") or "").strip()
-    if not resolved_project and (devos_dir / "plane.yaml").is_file():
-        try:
-            py = yaml.safe_load((devos_dir / "plane.yaml").read_text(encoding="utf-8")) or {}
-            if isinstance(py, dict):
-                resolved_project = str(py.get("project") or "").strip()
-        except Exception:
-            pass
-
+    resolved_project = (
+        project_name.strip()
+        or str(tracker_sec.get("project") or "").strip()
+        or _read_yaml_project(devos_dir / "tracker.yaml")
+        or _read_yaml_project(devos_dir / "plane.yaml")
+    )
     if not resolved_project:
-        raise ValueError("Projeto no Plane não informado. Passe -p \"<NOME>\" (ou já tenha .devos.toml / .devos/config.toml).")
+        raise ValueError(
+            "Projeto no tracker não informado. Passe -p \"<NOME>\" (ou já tenha .devos.toml / .devos/config.toml)."
+        )
 
     if not base_branch:
         base_branch = str(git_sec.get("base_branch") or "").strip()
@@ -1777,25 +1652,39 @@ def init_or_migrate_project(
         )
         base_branch = r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else "main"
 
-    if plane_base_url is not None and plane_base_url.strip():
-        plane_sec["base_url"] = plane_base_url.strip().rstrip("/")
-    elif "base_url" in plane_sec and str(plane_sec["base_url"]).strip():
-        plane_sec["base_url"] = str(plane_sec["base_url"]).strip().rstrip("/")
+    # [tracker]
+    if tracker_provider is not None and tracker_provider.strip():
+        tracker_sec["provider"] = tracker_provider.strip().lower()
+    elif not str(tracker_sec.get("provider") or "").strip():
+        tracker_sec["provider"] = "plane"
+    provider = str(tracker_sec["provider"]).strip().lower()
 
-    if plane_workspace is not None and plane_workspace.strip():
-        plane_sec["workspace"] = plane_workspace.strip()
-    elif "workspace" in plane_sec and str(plane_sec["workspace"]).strip():
-        plane_sec["workspace"] = str(plane_sec["workspace"]).strip()
+    if tracker_base_url is not None and tracker_base_url.strip():
+        tracker_sec["base_url"] = tracker_base_url.strip().rstrip("/")
+    elif str(tracker_sec.get("base_url") or "").strip():
+        tracker_sec["base_url"] = str(tracker_sec["base_url"]).strip().rstrip("/")
+    if tracker_workspace is not None and tracker_workspace.strip():
+        tracker_sec["workspace"] = tracker_workspace.strip()
+    elif str(tracker_sec.get("workspace") or "").strip():
+        tracker_sec["workspace"] = str(tracker_sec["workspace"]).strip()
+    tracker_sec["project"] = resolved_project
+    ordered_tracker: dict[str, Any] = {}
+    for k in ("provider", "base_url", "workspace", "project"):
+        if k in tracker_sec and str(tracker_sec[k]).strip():
+            ordered_tracker[k] = str(tracker_sec[k]).strip()
+    for k, v in tracker_sec.items():
+        if k not in ordered_tracker:
+            ordered_tracker[k] = v
 
-    plane_sec["project"] = resolved_project
-    ordered_plane: dict[str, Any] = {}
-    for k in ("base_url", "workspace", "project"):
-        if k in plane_sec and str(plane_sec[k]).strip():
-            ordered_plane[k] = str(plane_sec[k]).strip()
-    for k, v in plane_sec.items():
-        if k not in ordered_plane:
-            ordered_plane[k] = v
-    plane_sec = ordered_plane
+    # [docs]
+    if docs_provider is not None and docs_provider.strip():
+        docs_sec["provider"] = docs_provider.strip().lower()
+    elif not str(docs_sec.get("provider") or "").strip():
+        docs_sec["provider"] = "repo-markdown"
+    if docs_dir is not None and docs_dir.strip():
+        docs_sec["dir"] = docs_dir.strip()
+    elif not str(docs_sec.get("dir") or "").strip():
+        docs_sec["dir"] = "docs"
 
     git_sec["base_branch"] = base_branch
     if test_cmd is not None:
@@ -1811,7 +1700,8 @@ def init_or_migrate_project(
     else:
         cmd_sec.setdefault("build", "")
 
-    existing_cfg["plane"] = plane_sec
+    existing_cfg["tracker"] = ordered_tracker
+    existing_cfg["docs"] = docs_sec
     existing_cfg["git"] = git_sec
     existing_cfg["commands"] = cmd_sec
 
@@ -1822,11 +1712,15 @@ def init_or_migrate_project(
     (devos_dir / "schemas").mkdir(parents=True, exist_ok=True)
     (devos_dir / "templates").mkdir(parents=True, exist_ok=True)
 
-    # Sync JSON Schemas from toolkit into .devos/schemas/ for IDE validation & autocomplete
+    # Sync JSON Schemas from toolkit into .devos/schemas/ and drop the obsolete plane schema
     src_schemas_dir = devos_home / "schemas"
     if src_schemas_dir.is_dir():
         for src_schema in sorted(src_schemas_dir.glob("*.schema.json")):
             shutil.copy2(src_schema, devos_dir / "schemas" / src_schema.name)
+    stale_schema = devos_dir / "schemas" / "plane.schema.json"
+    if stale_schema.is_file():
+        stale_schema.unlink()
+        migrated_tracker = True
 
     # Copy requested playbooks from toolkit into .devos/playbooks/
     copied_playbooks: list[str] = []
@@ -1858,66 +1752,78 @@ def init_or_migrate_project(
             print("==> Migrado .devos.toml -> .devos/config.toml (configurações anteriores preservadas)")
     elif not quiet:
         print(f"==> Atualizado .devos/config.toml (project={resolved_project}, base_branch={base_branch})")
+    if migrated_tracker and not quiet:
+        print("==> Migrado layout legado do Plane -> [tracker]/[docs] (config, schemas)")
 
-    # Plane structure: if .devos/plane.yaml doesn't exist yet (or --force), inspect Plane first!
-    dst_plane = devos_dir / "plane.yaml"
-    src_plane = devos_home / "defaults" / "plane.yaml"
-    default_plane_spec = yaml.safe_load(src_plane.read_text(encoding="utf-8")) if src_plane.is_file() else {}
-    imported_from_plane = False
+    # .devos/plane.yaml -> .devos/tracker.yaml
+    if _migrate_plane_yaml(devos_dir):
+        migrated_tracker = True
+        if not quiet:
+            print("==> Migrado .devos/plane.yaml -> .devos/tracker.yaml (provider: plane)")
 
-    if not dst_plane.is_file() or force_overwrite:
+    # Tracker structure: if .devos/tracker.yaml doesn't exist yet (or --force), inspect the live tracker first
+    dst_tracker = devos_dir / "tracker.yaml"
+    src_tracker = devos_home / "defaults" / "tracker.yaml"
+    default_tracker_spec = yaml.safe_load(src_tracker.read_text(encoding="utf-8")) if src_tracker.is_file() else {}
+    imported_from_tracker = False
+
+    if not dst_tracker.is_file() or force_overwrite:
         init_ctx = resolve_project_context(devos_home, repo_dir)
-        init_plane_env = build_planecli_env(init_ctx)
-        live = (
-            None
-            if use_default_plane
-            else fetch_live_plane_state(
-                resolved_project,
-                env=init_plane_env,
-                ctx=init_ctx,
-                container=container,
-            )
-        )
+        live = None
+        if not use_default_tracker:
+            try:
+                live = get_tracker(init_ctx).fetch_live_structure(resolved_project)
+            except (NotImplementedError, ValueError):
+                live = None
         if live and (live.get("states") or live.get("labels") or live.get("modules")):
             existing_spec = None
-            if dst_plane.is_file() and not force_overwrite:
+            if dst_tracker.is_file() and not force_overwrite:
                 try:
-                    existing_spec = yaml.safe_load(dst_plane.read_text(encoding="utf-8")) or {}
+                    existing_spec = yaml.safe_load(dst_tracker.read_text(encoding="utf-8")) or {}
                 except Exception:
                     existing_spec = None
-            spec = build_plane_spec_from_live(live, default_plane_spec, existing_spec=existing_spec)
+            spec = build_tracker_spec_from_live(live, default_tracker_spec or {}, existing_spec=existing_spec)
             header = (
-                f"# Estrutura do Plane importada do projeto existente '{live['project']}'\n"
-                "# Edite este arquivo e rode 'devos plane apply' para aplicar alterações (com confirmação explícita).\n"
+                f"# Estrutura do tracker importada do projeto existente '{live['project']}'\n"
+                "# Edite este arquivo e rode 'devos tracker apply' para aplicar alterações (com confirmação explícita).\n"
             )
-            dst_plane.write_text(_dump_plane_yaml(spec, header), encoding="utf-8")
-            imported_from_plane = True
+            dst_tracker.write_text(_dump_tracker_yaml(spec, header, provider=provider), encoding="utf-8")
+            imported_from_tracker = True
             if not quiet:
                 st_names = ", ".join(s["name"] for s in spec.get("states") or [])
                 print(
-                    f"==> Projeto '{live['project']}' encontrado no Plane: estrutura atual adotada em .devos/plane.yaml "
-                    f"({len(spec.get('states') or [])} estados, {len(spec.get('labels') or [])} labels, "
+                    f"==> Projeto '{live['project']}' encontrado no tracker ({provider}): estrutura atual adotada em "
+                    f".devos/tracker.yaml ({len(spec.get('states') or [])} estados, {len(spec.get('labels') or [])} labels, "
                     f"{len(spec.get('modules') or [])} módulos)"
                 )
                 if st_names:
                     print(f"    Estados importados: {st_names}")
-        elif src_plane.is_file():
-            content = src_plane.read_text(encoding="utf-8")
-            content = content.replace("$schema=../schemas/", "$schema=./schemas/")
+        else:
+            if src_tracker.is_file():
+                content = src_tracker.read_text(encoding="utf-8")
+                content = re.sub(
+                    r"\$schema=\S*tracker\.schema\.json", "$schema=./schemas/tracker.schema.json", content, count=1
+                )
+            else:
+                content = f"{_TRACKER_SCHEMA_LINE}\nprovider: {provider}\nproject: \"\"\n"
+            if re.search(r"^provider:", content, flags=re.M):
+                content = re.sub(r"^provider:.*$", f"provider: {provider}", content, count=1, flags=re.M)
+            else:
+                content = content.rstrip("\n") + f"\nprovider: {provider}\n"
             content = re.sub(r'^project:\s*""', f'project: "{resolved_project}"', content, count=1, flags=re.M)
-            dst_plane.write_text(content, encoding="utf-8")
+            dst_tracker.write_text(content, encoding="utf-8")
             if not quiet:
-                reason = "(--use-default-plane)" if use_default_plane else "(projeto novo ou Plane não acessível)"
-                print(f"==> Criado .devos/plane.yaml a partir do padrão do toolkit {reason}")
+                reason = "(--use-default-tracker)" if use_default_tracker else "(projeto novo ou tracker não acessível)"
+                print(f"==> Criado .devos/tracker.yaml a partir do padrão do toolkit {reason}")
     else:
-        raw_text = dst_plane.read_text(encoding="utf-8")
+        raw_text = dst_tracker.read_text(encoding="utf-8")
         if re.search(r'^project:\s*""\s*$', raw_text, flags=re.M):
-            dst_plane.write_text(
+            dst_tracker.write_text(
                 re.sub(r'^project:\s*""\s*$', f'project: "{resolved_project}"', raw_text, count=1, flags=re.M),
                 encoding="utf-8",
             )
         if not quiet:
-            print("==> Mantido .devos/plane.yaml já existente (use 'devos plane pull' para reimportar do Plane)")
+            print("==> Mantido .devos/tracker.yaml já existente (use 'devos tracker pull' para reimportar do tracker)")
 
     # Copy default skills.yaml if missing
     dst_skills = devos_dir / "skills.yaml"
@@ -1928,11 +1834,17 @@ def init_or_migrate_project(
         if not quiet:
             print("==> Criado .devos/skills.yaml a partir do padrão do toolkit")
 
-    # Copy default agents/*.yaml (only missing ones unless --force)
+    # Agents: migrate existing project agents in place, then copy defaults (only missing unless --force)
     dst_agents = devos_dir / "agents"
     src_agents = devos_home / "agents"
+    existing_agent_files = sorted(list(dst_agents.glob("*.yaml")) + list(dst_agents.glob("*.yml")))
+    if not force_overwrite:
+        migrated_agents = [f.stem for f in existing_agent_files if _migrate_agent_yaml(f)]
+        if migrated_agents:
+            migrated_tracker = True
+            if not quiet:
+                print(f"==> Migrados agentes (plane: -> tracker:): {', '.join(migrated_agents)}")
     copied_agents: list[str] = []
-    existing_agent_files = list(dst_agents.glob("*.yaml")) + list(dst_agents.glob("*.yml"))
     if force_overwrite or not existing_agent_files:
         for src in sorted(list(src_agents.glob("*.yaml")) + list(src_agents.glob("*.yml"))):
             dst = dst_agents / src.name
@@ -1955,7 +1867,7 @@ def init_or_migrate_project(
     register_project(repo_dir)
 
     ctx = resolve_project_context(devos_home, repo_dir)
-    if imported_from_plane:
+    if imported_from_tracker:
         _warn_unmatched_agent_triggers(ctx, quiet=quiet)
 
     if not quiet:
@@ -1965,19 +1877,22 @@ def init_or_migrate_project(
     return {
         "repo_root": str(repo_dir),
         "project": resolved_project,
-        "plane_base_url": ctx.effective_plane_base_url,
-        "plane_workspace": ctx.effective_plane_workspace,
-        "plane_instance_key": ctx.plane_instance_key,
+        "tracker_provider": ctx.tracker_provider,
+        "tracker_base_url": ctx.effective_tracker_base_url,
+        "tracker_workspace": ctx.effective_tracker_workspace,
+        "tracker_instance_key": ctx.tracker_instance_key,
+        "docs_provider": ctx.docs_provider,
         "base_branch": base_branch,
         "migrated_legacy": migrated_legacy,
-        "imported_from_plane": imported_from_plane,
+        "migrated_tracker": migrated_tracker,
+        "imported_from_tracker": imported_from_tracker,
         "compiled": compile_res["compiled"],
         "skills_sync": compile_res["skills_sync"],
     }
 
 
-def compute_plane_diff(live: dict[str, Any], desired: dict[str, Any]) -> dict[str, Any]:
-    """Compute a complete create/update/delete plan between live Plane and desired .devos/plane.yaml."""
+def compute_tracker_diff(live: dict[str, Any], desired: dict[str, Any]) -> dict[str, Any]:
+    """Compute a complete create/update/delete plan between live tracker metadata and desired .devos/tracker.yaml."""
     # 1. States
     live_states = {s["name"].lower(): s for s in (live.get("states") or [])}
     desired_states: dict[str, dict[str, Any]] = {}
@@ -1987,7 +1902,7 @@ def compute_plane_diff(live: dict[str, Any], desired: dict[str, Any]) -> dict[st
             desired_states[name.lower()] = {
                 "name": name,
                 "group": str(st.get("group") or "unstarted").strip().lower(),
-                "color": _norm_color(st.get("color") or "#64748B"),
+                "color": norm_color(st.get("color") or "#64748B"),
                 "description": str(st.get("description") or "").strip(),
             }
 
@@ -2024,7 +1939,7 @@ def compute_plane_diff(live: dict[str, Any], desired: dict[str, Any]) -> dict[st
             name = str(lbl["name"]).strip()
             desired_labels[name.lower()] = {
                 "name": name,
-                "color": _norm_color(lbl.get("color") or ""),
+                "color": norm_color(lbl.get("color") or ""),
                 "description": str(lbl.get("description") or "").strip(),
             }
             raw_label_keys[name.lower()] = set(lbl.keys())
@@ -2157,8 +2072,14 @@ def compute_plane_diff(live: dict[str, Any], desired: dict[str, Any]) -> dict[st
     }
 
 
-def format_plane_plan(project: str, diff: dict[str, Any]) -> str:
-    lines: list[str] = [f"Plano de alterações no Plane para o projeto '{project}':", ""]
+def format_tracker_plan(
+    project: str,
+    diff: dict[str, Any],
+    adapter: tracker_adapter.TrackerAdapter | None = None,
+) -> str:
+    provider_label = adapter.provider if adapter is not None else "tracker"
+    features_write = bool(adapter.capabilities().project_features_write) if adapter is not None else False
+    lines: list[str] = [f"Plano de alterações no tracker ({provider_label}) para o projeto '{project}':", ""]
 
     def _fmt_changes(ch: dict[str, tuple[str, str]]) -> str:
         return ", ".join(f"{k}: {old or '(vazio)'} -> {new or '(vazio)'}" for k, (old, new) in ch.items())
@@ -2174,7 +2095,7 @@ def format_plane_plan(project: str, diff: dict[str, Any]) -> str:
         for d in st["delete"]:
             extra = " [ESTADO PADRÃO!]" if d.get("default") else ""
             lines.append(
-                f"  [- REMOVER]   {d['name']} (group={d['group']}){extra}  <-- ATENÇÃO: remoção definitiva no Plane!"
+                f"  [- REMOVER]   {d['name']} (group={d['group']}){extra}  <-- ATENÇÃO: remoção definitiva no tracker!"
             )
         lines.append("")
 
@@ -2188,7 +2109,7 @@ def format_plane_plan(project: str, diff: dict[str, Any]) -> str:
         for u in lb["update"]:
             lines.append(f"  [~ ATUALIZAR] {u['live']['name']}: {_fmt_changes(u['changes'])}")
         for d in lb["delete"]:
-            lines.append(f"  [- REMOVER]   {d['name']}  <-- remoção definitiva no Plane")
+            lines.append(f"  [- REMOVER]   {d['name']}  <-- remoção definitiva no tracker")
         lines.append("")
 
     # Modules
@@ -2200,7 +2121,7 @@ def format_plane_plan(project: str, diff: dict[str, Any]) -> str:
         for u in md["update"]:
             lines.append(f"  [~ ATUALIZAR] {u['live']['name']}: {_fmt_changes(u['changes'])}")
         for d in md["delete"]:
-            lines.append(f"  [- REMOVER]   {d['name']}  <-- remoção definitiva no Plane")
+            lines.append(f"  [- REMOVER]   {d['name']}  <-- remoção definitiva no tracker")
         lines.append("")
 
     # Features
@@ -2216,36 +2137,37 @@ def format_plane_plan(project: str, diff: dict[str, Any]) -> str:
                 lines.append(f"  {tag} estimates: {old_s} -> {new_s}")
             else:
                 lines.append(f"  {tag} {f['field']}: {f['old']} -> {f['new']}")
-        lines.append(
-            "  (nota: a API pública do Plane / planecli não expõe atualização de features do projeto; "
-            "ajuste cycles/modules/estimates na UI do Plane se necessário)"
-        )
+        if not features_write:
+            lines.append(
+                f"  (nota: o provedor '{provider_label}' não expõe atualização de features do projeto via API; "
+                "ajuste cycles/modules/estimates na UI do tracker se necessário)"
+            )
         lines.append("")
 
     # Declarative custom fields notice
     cf = diff["custom_fields"]
     if cf["create"] or cf["delete"]:
-        lines.append("Campos Customizados (.devos/plane.yaml -> templates dos agentes):")
+        lines.append("Campos Customizados (.devos/tracker.yaml -> templates dos agentes):")
         for c in cf["create"]:
             lines.append(f"  [i CAMPO]     +{c['name']} ({c.get('type', 'text')}) — aplicado nos templates dos agentes")
         for c in cf["delete"]:
-            lines.append(f"  [i CAMPO]     -{c['name']} (presente no Plane, ausente em .devos/plane.yaml)")
+            lines.append(f"  [i CAMPO]     -{c['name']} (presente no tracker, ausente em .devos/tracker.yaml)")
         lines.append("")
 
     s = diff["summary"]
     manual_features = s.get("manual_features", len(diff.get("features") or []))
     api_total = s.get("api_total", s["total"] - manual_features)
     api_destructive = s.get("api_destructive", s["delete"])
-    if manual_features > 0:
+    if manual_features > 0 and not features_write:
         lines.append(
             f"Resumo: {s['create']} criar, {s['update']} atualizar, {s['delete']} remover "
             f"(aplicáveis via API: {api_total}, destrutivas via API: {api_destructive}; "
-            f"{manual_features} em features exigem ajuste manual na UI do Plane)."
+            f"{manual_features} em features exigem ajuste manual na UI do tracker)."
         )
     else:
         lines.append(
             f"Resumo: {s['create']} criar, {s['update']} atualizar, {s['delete']} remover "
-            f"(total: {s['total']} alterações no Plane; {s['destructive']} destrutiva(s))."
+            f"(total: {s['total']} alterações no tracker; {s['destructive']} destrutiva(s))."
         )
     return "\n".join(lines)
 
@@ -2253,8 +2175,8 @@ def format_plane_plan(project: str, diff: dict[str, Any]) -> str:
 def _ask_explicit_confirmation(prompt_msg: str, require_word: str = "") -> bool:
     if not sys.stdin.isatty():
         print(
-            "Erro: confirmação interativa obrigatória antes de alterar o Plane.\n"
-            "Revise com 'devos plane diff' (ou '--dry-run') e rode em terminal interativo ou passe '--yes'.",
+            "Erro: confirmação interativa obrigatória antes de alterar o tracker.\n"
+            "Revise com 'devos tracker diff' (ou '--dry-run') e rode em terminal interativo ou passe '--yes'.",
             file=sys.stderr,
         )
         return False
@@ -2268,59 +2190,60 @@ def _ask_explicit_confirmation(prompt_msg: str, require_word: str = "") -> bool:
     return answer in ("s", "sim", "y", "yes")
 
 
-def apply_plane_structure(
+def apply_tracker_structure(
     ctx: ProjectContext,
     project_override: str = "",
-    container: str = "plane-api-1",
     dry_run: bool = False,
     auto_yes: bool = False,
 ) -> int:
-    desired = load_plane_spec(ctx)
-    project = project_override.strip() or ctx.plane_project
+    desired = load_tracker_spec(ctx)
+    project = project_override.strip() or ctx.tracker_project
     if not project:
-        print("Erro: projeto Plane não definido (.devos/config.toml ou -p).", file=sys.stderr)
+        print("Erro: projeto do tracker não definido (.devos/config.toml ou -p).", file=sys.stderr)
         return 1
 
-    if not shutil.which("planecli"):
-        print("Erro: planecli não encontrado no PATH.", file=sys.stderr)
+    try:
+        adapter = get_tracker(ctx)
+    except (NotImplementedError, ValueError) as exc:
+        print(f"Erro: {exc}", file=sys.stderr)
         return 1
 
-    plane_env = build_planecli_env(ctx)
-
-    print(f"==> Verificando estado atual do projeto '{project}' no Plane...")
-    live = fetch_live_plane_state(project, env=plane_env, ctx=ctx, container=container)
+    print(f"==> Verificando estado atual do projeto '{project}' no tracker ({adapter.provider})...")
+    live = adapter.fetch_live_structure(project)
     if live is None:
         print(
-            f"Erro: projeto '{project}' não encontrado no Plane (ou planecli sem conexão).\n"
-            f"Crie o projeto primeiro com: planecli project create \"{project}\" -i \"<ID>\"",
+            f"Erro: projeto '{project}' não encontrado no tracker (ou CLI/conexão do provedor '{adapter.provider}' indisponível).\n"
+            "Crie o projeto primeiro no tracker e confira 'devos tracker auth status --check'.",
             file=sys.stderr,
         )
         return 1
 
-    diff = compute_plane_diff(live, desired)
+    diff = compute_tracker_diff(live, desired)
     print("")
-    print(format_plane_plan(live["project"] or project, diff))
+    print(format_tracker_plan(live["project"] or project, diff, adapter=adapter))
     print("")
 
     api_total = diff["summary"]["api_total"]
     api_destructive = diff["summary"]["api_destructive"]
+    features_write = bool(adapter.capabilities().project_features_write)
+    features_notice = (
+        "  [aviso] Diferenças detectadas em features (cycles/modules/estimates): "
+        f"o provedor '{adapter.provider}' não expõe atualização de features do projeto via API; "
+        "ajuste cycles/modules/estimates na UI do tracker se necessário."
+    )
 
     if api_total == 0:
         if diff["features"]:
-            print(
-                "  [aviso] Diferenças detectadas apenas em features (cycles/modules/estimates): "
-                "a API pública do Plane / planecli não expõe atualização de features do projeto; "
-                "ajuste cycles/modules/estimates na UI do Plane se necessário."
-            )
+            print(features_notice if not features_write else "  [aviso] Há diferenças em features pendentes.")
         else:
-            print("==> Nenhuma alteração pendente no Plane (já está sincronizado com .devos/plane.yaml).")
+            print("==> Nenhuma alteração pendente no tracker (já está sincronizado com .devos/tracker.yaml).")
         if ctx.has_devos_dir and not dry_run:
             compile_templates(ctx, verbose=False)
             print("==> Templates locais dos agentes verificados/recompilados.")
         return 0
 
     if dry_run:
-        print("==> Modo dry-run: nenhuma alteração foi aplicada no Plane.")
+        print("==> Modo dry-run: nenhuma alteração foi aplicada no tracker.")
         return 0
 
     if not auto_yes:
@@ -2332,148 +2255,53 @@ def apply_plane_structure(
             )
         else:
             ok = _ask_explicit_confirmation(
-                f"Deseja aplicar essas {api_total} alteração(ões) no Plane? [s/N]: "
+                f"Deseja aplicar essas {api_total} alteração(ões) no tracker? [s/N]: "
             )
         if not ok:
-            print("==> Operação cancelada. Nenhuma alteração foi feita no Plane.")
+            print("==> Operação cancelada. Nenhuma alteração foi feita no tracker.")
             return 1
 
-    print(f"==> Aplicando alterações no Plane ({live['project'] or project})...")
+    print(f"==> Aplicando alterações no tracker ({live['project'] or project})...")
     errors = 0
 
-    # 1. States: create -> update -> delete (always create before delete for safety)
-    for s in diff["states"]["create"]:
-        cmd = ["planecli", "state", "create", s["name"], "-p", project, "--group", s["group"], "--color", s["color"]]
-        if s.get("description"):
-            cmd += ["-d", s["description"]]
-        r = subprocess.run(cmd, capture_output=True, text=True, check=False, env=plane_env)
-        if r.returncode == 0:
-            print(f"  [+] state criado: {s['name']} ({s['group']})")
+    def _report(ok_msg: str, fail_msg: str, result: tuple[bool, str]) -> None:
+        nonlocal errors
+        ok, detail = result
+        if ok:
+            print(f"  {ok_msg}")
         else:
             errors += 1
-            print(f"  [!] falha ao criar state '{s['name']}': {(r.stderr or r.stdout).strip()[:160]}", file=sys.stderr)
+            print(f"  [!] {fail_msg}: {str(detail).strip()[:160]}", file=sys.stderr)
 
-    for u in diff["states"]["update"]:
-        lv = u["live"]
-        target_ref = lv["id"] or lv["name"]
-        cmd = ["planecli", "state", "update", target_ref, "-p", project]
-        if "group" in u["changes"]:
-            cmd += ["--group", u["desired"]["group"]]
-        if "color" in u["changes"]:
-            cmd += ["--color", u["desired"]["color"]]
-        if "description" in u["changes"]:
-            cmd += ["-d", u["desired"]["description"]]
-        r = subprocess.run(cmd, capture_output=True, text=True, check=False, env=plane_env)
-        if r.returncode == 0:
-            print(f"  [~] state atualizado: {lv['name']}")
-        else:
-            errors += 1
-            print(f"  [!] falha ao atualizar state '{lv['name']}': {(r.stderr or r.stdout).strip()[:160]}", file=sys.stderr)
+    # Per resource: create -> update -> delete (always create before delete for safety)
+    resources = (
+        ("state", "states", adapter.create_state, adapter.update_state, adapter.delete_state),
+        ("label", "labels", adapter.create_label, adapter.update_label, adapter.delete_label),
+        ("módulo", "modules", adapter.create_module, adapter.update_module, adapter.delete_module),
+    )
+    for noun, key, create_fn, update_fn, delete_fn in resources:
+        for item in diff[key]["create"]:
+            _report(
+                f"[+] {noun} criado: {item['name']}",
+                f"falha ao criar {noun} '{item['name']}'",
+                create_fn(project, item),
+            )
+        for upd in diff[key]["update"]:
+            lv = upd["live"]
+            _report(
+                f"[~] {noun} atualizado: {lv['name']}",
+                f"falha ao atualizar {noun} '{lv['name']}'",
+                update_fn(project, lv, upd["desired"], upd["changes"]),
+            )
+        for lv in diff[key]["delete"]:
+            _report(
+                f"[-] {noun} removido: {lv['name']}",
+                f"falha ao remover {noun} '{lv['name']}'",
+                delete_fn(project, lv),
+            )
 
-    for d in diff["states"]["delete"]:
-        target_ref = d["id"] or d["name"]
-        r = subprocess.run(
-            ["planecli", "state", "delete", target_ref, "-p", project],
-            capture_output=True,
-            text=True,
-            check=False,
-            env=plane_env,
-        )
-        if r.returncode == 0:
-            print(f"  [-] state removido: {d['name']}")
-        else:
-            errors += 1
-            print(f"  [!] falha ao remover state '{d['name']}': {(r.stderr or r.stdout).strip()[:160]}", file=sys.stderr)
-
-    # 2. Labels: create -> update -> delete
-    for l in diff["labels"]["create"]:
-        cmd = ["planecli", "label", "create", l["name"], "-p", project]
-        if l.get("color"):
-            cmd += ["--color", l["color"]]
-        if l.get("description"):
-            cmd += ["-d", l["description"]]
-        r = subprocess.run(cmd, capture_output=True, text=True, check=False, env=plane_env)
-        if r.returncode == 0:
-            print(f"  [+] label criada: {l['name']}")
-        else:
-            errors += 1
-            print(f"  [!] falha ao criar label '{l['name']}': {(r.stderr or r.stdout).strip()[:160]}", file=sys.stderr)
-
-    for u in diff["labels"]["update"]:
-        lv = u["live"]
-        target_ref = lv["id"] or lv["name"]
-        cmd = ["planecli", "label", "update", target_ref, "-p", project]
-        if "color" in u["changes"]:
-            cmd += ["--color", u["desired"]["color"]]
-        if "description" in u["changes"]:
-            cmd += ["-d", u["desired"]["description"]]
-        r = subprocess.run(cmd, capture_output=True, text=True, check=False, env=plane_env)
-        if r.returncode == 0:
-            print(f"  [~] label atualizada: {lv['name']}")
-        else:
-            errors += 1
-            print(f"  [!] falha ao atualizar label '{lv['name']}': {(r.stderr or r.stdout).strip()[:160]}", file=sys.stderr)
-
-    for d in diff["labels"]["delete"]:
-        target_ref = d["id"] or d["name"]
-        r = subprocess.run(
-            ["planecli", "label", "delete", target_ref, "-p", project],
-            capture_output=True,
-            text=True,
-            check=False,
-            env=plane_env,
-        )
-        if r.returncode == 0:
-            print(f"  [-] label removida: {d['name']}")
-        else:
-            errors += 1
-            print(f"  [!] falha ao remover label '{d['name']}': {(r.stderr or r.stdout).strip()[:160]}", file=sys.stderr)
-
-    # 3. Modules: create -> update -> delete
-    for m in diff["modules"]["create"]:
-        cmd = ["planecli", "module", "create", m["name"], "-p", project]
-        if m.get("description"):
-            cmd += ["-d", m["description"]]
-        r = subprocess.run(cmd, capture_output=True, text=True, check=False, env=plane_env)
-        if r.returncode == 0:
-            print(f"  [+] módulo criado: {m['name']}")
-        else:
-            errors += 1
-            print(f"  [!] falha ao criar módulo '{m['name']}': {(r.stderr or r.stdout).strip()[:160]}", file=sys.stderr)
-
-    for u in diff["modules"]["update"]:
-        lv = u["live"]
-        target_ref = lv["id"] or lv["name"]
-        cmd = ["planecli", "module", "update", target_ref, "-p", project, "-d", u["desired"]["description"]]
-        r = subprocess.run(cmd, capture_output=True, text=True, check=False, env=plane_env)
-        if r.returncode == 0:
-            print(f"  [~] módulo atualizado: {lv['name']}")
-        else:
-            errors += 1
-            print(f"  [!] falha ao atualizar módulo '{lv['name']}': {(r.stderr or r.stdout).strip()[:160]}", file=sys.stderr)
-
-    for d in diff["modules"]["delete"]:
-        target_ref = d["id"] or d["name"]
-        r = subprocess.run(
-            ["planecli", "module", "delete", target_ref, "-p", project],
-            capture_output=True,
-            text=True,
-            check=False,
-            env=plane_env,
-        )
-        if r.returncode == 0:
-            print(f"  [-] módulo removido: {d['name']}")
-        else:
-            errors += 1
-            print(f"  [!] falha ao remover módulo '{d['name']}': {(r.stderr or r.stdout).strip()[:160]}", file=sys.stderr)
-
-    # 4. Features (cycles, modules, estimates): API-first informational notice (no Docker)
-    if diff["features"]:
-        print(
-            "  [aviso] Diferenças detectadas em features (cycles/modules/estimates): "
-            "a API pública do Plane / planecli não expõe atualização de features do projeto; "
-            "ajuste cycles/modules/estimates na UI do Plane se necessário."
-        )
+    if diff["features"] and not features_write:
+        print(features_notice)
 
     if ctx.has_devos_dir:
         print("==> Recompilando templates dos agentes com a estrutura atualizada...")
@@ -2482,55 +2310,59 @@ def apply_plane_structure(
     if errors:
         print(f"==> Concluído com {errors} erro(s).", file=sys.stderr)
         return 1
-    print("==> Alterações aplicadas no Plane com sucesso!")
+    print("==> Alterações aplicadas no tracker com sucesso!")
     return 0
 
 
-def pull_plane_structure(
+def pull_tracker_structure(
     ctx: ProjectContext,
     project_override: str = "",
-    container: str = "plane-api-1",
     auto_yes: bool = False,
 ) -> int:
     if not ctx.has_devos_dir or not ctx.devos_dir:
         print("Erro: este diretório ainda não possui .devos/. Rode 'devos init -p \"<PROJETO>\"' primeiro.", file=sys.stderr)
         return 1
 
-    project = project_override.strip() or ctx.plane_project
+    project = project_override.strip() or ctx.tracker_project
     if not project:
-        print("Erro: projeto Plane não definido (.devos/config.toml ou -p).", file=sys.stderr)
+        print("Erro: projeto do tracker não definido (.devos/config.toml ou -p).", file=sys.stderr)
         return 1
 
-    plane_env = build_planecli_env(ctx)
-    live = fetch_live_plane_state(project, env=plane_env, ctx=ctx, container=container)
+    try:
+        adapter = get_tracker(ctx)
+    except (NotImplementedError, ValueError) as exc:
+        print(f"Erro: {exc}", file=sys.stderr)
+        return 1
+
+    live = adapter.fetch_live_structure(project)
     if live is None:
-        print(f"Erro: projeto '{project}' não encontrado no Plane (ou planecli indisponível).", file=sys.stderr)
+        print(f"Erro: projeto '{project}' não encontrado no tracker (ou CLI/conexão indisponível).", file=sys.stderr)
         return 1
 
-    src_default = ctx.devos_home / "defaults" / "plane.yaml"
+    src_default = ctx.devos_home / "defaults" / "tracker.yaml"
     default_spec = yaml.safe_load(src_default.read_text(encoding="utf-8")) if src_default.is_file() else {}
-    dst_plane = ctx.devos_dir / "plane.yaml"
-    existing_spec = yaml.safe_load(dst_plane.read_text(encoding="utf-8")) if dst_plane.is_file() else None
-    new_spec = build_plane_spec_from_live(live, default_spec, existing_spec=existing_spec)
+    dst_tracker = ctx.devos_dir / "tracker.yaml"
+    existing_spec = yaml.safe_load(dst_tracker.read_text(encoding="utf-8")) if dst_tracker.is_file() else None
+    new_spec = build_tracker_spec_from_live(live, default_spec or {}, existing_spec=existing_spec)
 
-    print(f"==> Estado atual no Plane ('{live['project']}'):")
+    print(f"==> Estado atual no tracker ('{live['project']}'):")
     print(f"    Estados ({len(new_spec['states'])}): {', '.join(s['name'] for s in new_spec['states']) or '(nenhum)'}")
     print(f"    Labels  ({len(new_spec['labels'])}): {', '.join(l['name'] for l in new_spec['labels']) or '(nenhuma)'}")
     print(f"    Módulos ({len(new_spec['modules'])}): {', '.join(m['name'] for m in new_spec['modules']) or '(nenhum)'}")
 
-    if dst_plane.is_file() and not auto_yes:
+    if dst_tracker.is_file() and not auto_yes:
         if not _ask_explicit_confirmation(
-            f"Deseja atualizar '{dst_plane}' com a estrutura atual do Plane (preservando gates/campos locais)? [s/N]: "
+            f"Deseja atualizar '{dst_tracker}' com a estrutura atual do tracker (preservando gates/campos locais)? [s/N]: "
         ):
             print("==> Operação cancelada.")
             return 1
 
     header = (
-        f"# Estrutura do Plane importada do projeto '{live['project']}' via 'devos plane pull'\n"
-        "# Edite este arquivo e rode 'devos plane apply' para aplicar alterações no Plane (com confirmação explícita).\n"
+        f"# Estrutura do tracker importada do projeto '{live['project']}' via 'devos tracker pull'\n"
+        "# Edite este arquivo e rode 'devos tracker apply' para aplicar alterações no tracker (com confirmação explícita).\n"
     )
-    dst_plane.write_text(_dump_plane_yaml(new_spec, header), encoding="utf-8")
-    print(f"==> Atualizado {dst_plane}")
+    dst_tracker.write_text(_dump_tracker_yaml(new_spec, header, provider=adapter.provider), encoding="utf-8")
+    print(f"==> Atualizado {dst_tracker}")
     _warn_unmatched_agent_triggers(ctx, quiet=False)
     compile_templates(ctx, verbose=False)
     print("==> Templates dos agentes recompilados.")
@@ -2562,6 +2394,10 @@ def _cmd_compile(args: argparse.Namespace) -> int:
     return 0
 
 
+def _ctx_from_args(args: argparse.Namespace) -> ProjectContext:
+    return resolve_project_context(args.devos_home, args.repo, force_global=args.global_mode)
+
+
 def _cmd_init(args: argparse.Namespace) -> int:
     try:
         res = init_or_migrate_project(
@@ -2574,11 +2410,13 @@ def _cmd_init(args: argparse.Namespace) -> int:
             build_cmd=args.build_cmd,
             playbooks=args.playbooks,
             force_overwrite=args.force,
-            use_default_plane=args.use_default_plane,
-            container=args.container,
+            use_default_tracker=args.use_default_tracker,
             quiet=args.quiet,
-            plane_base_url=args.base_url,
-            plane_workspace=args.workspace,
+            tracker_provider=args.provider,
+            tracker_base_url=args.base_url,
+            tracker_workspace=args.workspace,
+            docs_provider=args.docs_provider,
+            docs_dir=args.docs_dir,
         )
     except ValueError as exc:
         print(f"Erro: {exc}", file=sys.stderr)
@@ -2648,44 +2486,74 @@ def _cmd_resolve_agent(args: argparse.Namespace) -> int:
 
 
 def _cmd_agents_ls(args: argparse.Namespace) -> int:
-    ctx = resolve_project_context(args.devos_home, args.repo, force_global=args.global_mode)
+    ctx = _ctx_from_args(args)
+    agents = load_agents(ctx, include_disabled=True)
+    rows: list[dict[str, Any]] = []
+    for ag in agents:
+        email = ag["tracker_user"]["email"]
+        try:
+            tok_info = resolve_tracker_env(ctx, base_agent=ag["name"], email=email)
+            has_tok = tok_info.get("token_source") not in (None, "", "missing")
+        except (NotImplementedError, ValueError):
+            has_tok = False
+        skills, _ = resolve_agent_skills(ctx, ag["name"], ag["raw"])
+        rows.append(
+            {
+                "name": ag["name"],
+                "enabled": ag["enabled"],
+                "command": ag["command"],
+                "model": ag["model"],
+                "has_fallback": ag["has_fallback"],
+                "fallback_command": ag["fallback_command"],
+                "fallback_model": ag["fallback_model"],
+                "ws_mode": ag["ws_mode"],
+                "skills": [s["id"] for s in skills],
+                "tracker_user": ag["tracker_user"],
+                "has_token": has_tok,
+                "triggers": ag["triggers"],
+            }
+        )
+
+    if args.json_out:
+        print(json.dumps(rows, indent=2, ensure_ascii=False))
+        return 0
+
     scope = f"PROJETO '{ctx.project_slug}' ({ctx.agents_dir})" if ctx.has_devos_dir else f"GLOBAL ({ctx.agents_dir})"
-    print(f"Escopo: {scope} | Plane: {ctx.plane_project or '(não definido)'} | Instância: {ctx.plane_instance_key}")
     print(
-        f"{'AGENTE':<14} {'ATIVO':<6} {'PRIMARY':<32} {'FALLBACK':<26} {'WS':<9} {'SKILLS':<18} {'PLANE USER':<26} {'GATILHOS PLANE'}"
+        f"Escopo: {scope} | Tracker: {ctx.tracker_provider}/{ctx.tracker_project or '(não definido)'} "
+        f"| Instância: {ctx.tracker_instance_key}"
+    )
+    print(
+        f"{'AGENTE':<14} {'ATIVO':<6} {'PRIMARY':<32} {'FALLBACK':<26} {'WS':<9} {'SKILLS':<18} {'TRACKER USER':<26} {'GATILHOS'}"
     )
     print("-" * 160)
-    for ag in load_agents(ctx, include_disabled=True):
-        cmd_cli = (ag["command"].split() or ["?"])[0]
-        primary_col = f"{cmd_cli}/{ag['model'] or '(default)'}"
-        if ag["has_fallback"]:
-            fb_cli = (ag["fallback_command"].split() or ["?"])[0]
-            fb_col = f"{fb_cli}/{ag['fallback_model'] or '(default)'}"
+    for r in rows:
+        cmd_cli = (r["command"].split() or ["?"])[0]
+        primary_col = f"{cmd_cli}/{r['model'] or '(default)'}"
+        if r["has_fallback"]:
+            fb_cli = (r["fallback_command"].split() or ["?"])[0]
+            fb_col = f"{fb_cli}/{r['fallback_model'] or '(default)'}"
         else:
             fb_col = "-"
-        email = ag["plane_user"]["email"]
-        tok_info = resolve_plane_env(ctx, base_agent=ag["name"], plane_email=email)
-        has_tok = bool(tok_info["PLANE_API_KEY"])
-        user_col = f"{email} {'[ok]' if has_tok else '[--]'}"
-        skills, _ = resolve_agent_skills(ctx, ag["name"], ag["raw"])
-        sk_col = ",".join(s["id"] for s in skills[:3]) + ("..." if len(skills) > 3 else "")
+        user_col = f"{r['tracker_user']['email']} {'[ok]' if r['has_token'] else '[--]'}"
+        sk_col = ",".join(r["skills"][:3]) + ("..." if len(r["skills"]) > 3 else "")
         sk_col = sk_col or "-"
-        trig_str = ", ".join(ag["triggers"]) if ag["triggers"] else "(manual / gerente)"
-        enabled = "sim" if ag["enabled"] else "não"
+        trig_str = ", ".join(r["triggers"]) if r["triggers"] else "(manual / gerente)"
+        enabled = "sim" if r["enabled"] else "não"
         print(
-            f"{ag['name']:<14} {enabled:<6} {primary_col:<32} {fb_col:<26} {ag['ws_mode']:<9} {sk_col:<18} {user_col:<26} {trig_str}"
+            f"{r['name']:<14} {enabled:<6} {primary_col:<32} {fb_col:<26} {r['ws_mode']:<9} {sk_col:<18} {user_col:<26} {trig_str}"
         )
     return 0
 
 
 def _cmd_agents_json(args: argparse.Namespace) -> int:
-    ctx = resolve_project_context(args.devos_home, args.repo, force_global=args.global_mode)
+    ctx = _ctx_from_args(args)
     items = []
     for ag in load_agents(ctx, include_disabled=False):
         items.append(
             {
                 "name": ag["name"],
-                **ag["plane_user"],
+                **ag["tracker_user"],
             }
         )
     print(json.dumps(items, ensure_ascii=False))
@@ -2693,9 +2561,9 @@ def _cmd_agents_json(args: argparse.Namespace) -> int:
 
 
 def _cmd_check_gate(args: argparse.Namespace) -> int:
-    ctx = resolve_project_context(args.devos_home, args.repo, force_global=args.global_mode)
+    ctx = _ctx_from_args(args)
     labels = [x.strip() for x in (args.labels or "").split(",") if x.strip()]
-    is_gate, msg = check_plane_gate(ctx, args.state, labels=labels)
+    is_gate, msg = check_tracker_gate(ctx, args.state, labels=labels)
     if is_gate:
         print(msg)
         return 0
@@ -2703,12 +2571,28 @@ def _cmd_check_gate(args: argparse.Namespace) -> int:
 
 
 def _cmd_playbooks_ls(args: argparse.Namespace) -> int:
-    ctx = resolve_project_context(args.devos_home, args.repo, force_global=args.global_mode)
-    scope = f"PROJETO '{ctx.project_slug}'" if ctx.has_devos_dir else "GLOBAL"
+    ctx = _ctx_from_args(args)
     active, missing = resolve_project_playbooks(ctx)
     catalog_dir = ctx.devos_home / "playbooks"
     catalog = _discover_local_playbook_names(catalog_dir)
 
+    if args.json_out:
+        print(
+            json.dumps(
+                {
+                    "scope": "project" if ctx.has_devos_dir else "global",
+                    "local_dir": str(ctx.playbooks_dirs[0]) if ctx.playbooks_dirs else "",
+                    "active": active,
+                    "missing": missing,
+                    "catalog": catalog,
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+        return 0
+
+    scope = f"PROJETO '{ctx.project_slug}'" if ctx.has_devos_dir else "GLOBAL"
     print(f"Escopo: {scope} | Diretório local: {ctx.playbooks_dirs[0] if ctx.playbooks_dirs else '-'}")
     print("")
     print("Playbooks ativos neste projeto:")
@@ -2739,11 +2623,10 @@ def run_doctor(
     def add(name: str, status: str, detail: str) -> None:
         checks.append({"check": name, "status": status, "detail": detail})
 
-    # 1. Core tools
+    # 1. Core tools (tracker CLI availability is verified by the adapter in the live checks below)
     core_tools: list[tuple[str, bool]] = [
         ("python3", True),
         ("git", True),
-        ("planecli", False),
         ("ai-memory", False),
     ]
     if check_sandbox:
@@ -2768,7 +2651,9 @@ def run_doctor(
     if ctx.has_devos_dir and ctx.devos_dir:
         add("project:structure", "ok", f".devos/ detectado em {ctx.repo_root} (slug={ctx.project_slug})")
         if ctx.repo_root and (ctx.repo_root / ".devos.toml").is_file():
-            add("project:legacy-toml", "warn", ".devos.toml legado ainda presente; rode 'devos init' para consolidar")
+            add("project:legacy-toml", "warn", ".devos.toml legado ainda presente; rode 'devos init' para migrar")
+        if (ctx.devos_dir / "plane.yaml").is_file() or "plane" in ctx.config:
+            add("project:legacy-tracker", "warn", "layout legado (plane.yaml / [plane]) ainda presente; rode 'devos init' para migrar")
     elif ctx.is_project and ctx.repo_root:
         add("project:structure", "warn", f"usando .devos.toml legado em {ctx.repo_root}; rode 'devos init' para migrar para .devos/")
     else:
@@ -2776,10 +2661,10 @@ def run_doctor(
 
     # 3. Config & commands
     if ctx.is_project:
-        if ctx.plane_project:
-            add("config:plane-project", "ok", ctx.plane_project)
+        if ctx.tracker_project:
+            add("config:tracker-project", "ok", ctx.tracker_project)
         else:
-            add("config:plane-project", "warn", "plane.project não definido em .devos/config.toml")
+            add("config:tracker-project", "warn", "tracker.project não definido em .devos/config.toml")
         cmds = ctx.config.get("commands") if isinstance(ctx.config.get("commands"), dict) else {}
         filled = [k for k in ("test", "lint", "build") if str(cmds.get(k) or "").strip()]
         if filled:
@@ -2793,27 +2678,42 @@ def run_doctor(
         else:
             add("memory:marker", "warn", ".ai-memory.toml ausente na raiz (recomendado para worktrees não fragmentarem a memória)")
 
-    # Plane effective connection
-    base_url_disp = ctx.effective_plane_base_url or "(padrão)"
-    ws_disp = ctx.effective_plane_workspace or "(padrão)"
-    proj_disp = ctx.plane_project or "(não definido)"
-    add(
-        "plane:connection",
-        "ok",
-        f"base_url={base_url_disp} | workspace={ws_disp} | project={proj_disp} | instance={ctx.plane_instance_key}",
-    )
+    # 4. Tracker & docs connection
+    adapter: tracker_adapter.TrackerAdapter | None = None
+    base_url_disp = ctx.effective_tracker_base_url or "(padrão)"
+    ws_disp = ctx.effective_tracker_workspace or "(padrão)"
+    try:
+        adapter = get_tracker(ctx)
+        info = adapter.connection_info()
+        base_url_disp = str(info.get("base_url") or "") or "(padrão)"
+        ws_disp = str(info.get("workspace") or "") or "(padrão)"
+        add(
+            "tracker:connection",
+            "ok",
+            f"provider={adapter.provider} | base_url={base_url_disp} | workspace={ws_disp} "
+            f"| project={ctx.tracker_project or '(não definido)'} | instance={info.get('instance_key', ctx.tracker_instance_key)}",
+        )
+    except (NotImplementedError, ValueError) as exc:
+        add("tracker:connection", "error", str(exc))
 
-    # 4. Plane YAML
-    plane_spec = load_plane_spec(ctx)
-    states = [s for s in (plane_spec.get("states") or []) if isinstance(s, dict) and s.get("name")]
+    try:
+        dinfo = get_docs(ctx).connection_info()
+        detail = " | ".join(f"{k}={v}" for k, v in dinfo.items() if v != "")
+        add("docs:provider", "ok", detail or ctx.docs_provider)
+    except (NotImplementedError, ValueError, RuntimeError) as exc:
+        add("docs:provider", "error", str(exc))
+
+    # 5. Tracker YAML
+    tracker_spec = load_tracker_spec(ctx)
+    states = [s for s in (tracker_spec.get("states") or []) if isinstance(s, dict) and s.get("name")]
     if states:
-        add("plane:spec", "ok", f"{len(states)} estados em {ctx.plane_yaml_path}")
+        add("tracker:spec", "ok", f"{len(states)} estados em {ctx.tracker_yaml_path}")
     else:
-        add("plane:spec", "error", f"nenhum estado válido em {ctx.plane_yaml_path}")
+        add("tracker:spec", "error", f"nenhum estado válido em {ctx.tracker_yaml_path}")
 
     state_names_lower = {str(s["name"]).strip().lower() for s in states}
 
-    # 5. Agents, triggers, templates & tokens
+    # 6. Agents, triggers, templates & tokens
     agents = load_agents(ctx, include_disabled=False)
     if not agents:
         add("agents:active", "error", f"nenhum agente ativo encontrado em {ctx.agents_dir}")
@@ -2833,15 +2733,12 @@ def run_doctor(
             tpl_file = ctx.templates_dir / f"{ctx.template_name(ag['name'])}.md"
             if not tpl_file.is_file():
                 missing_templates.append(ag["name"])
-            tok_res = resolve_plane_env(
-                ctx,
-                base_agent=ag["name"],
-                plane_email=ag["plane_user"]["email"],
-            )
-            if not tok_res["PLANE_API_KEY"] or tok_res["token_source"] == "missing":
-                missing_tokens.append(ag["name"])
-            else:
-                token_sources.add(tok_res["token_source"])
+            if adapter is not None:
+                tok_res = adapter.resolve_env(base_agent=ag["name"], email=ag["tracker_user"]["email"])
+                if tok_res.get("token_source", "missing") == "missing":
+                    missing_tokens.append(ag["name"])
+                else:
+                    token_sources.add(str(tok_res["token_source"]))
 
         if invalid_agents:
             add("agents:active", "error", f"agentes inválidos: {', '.join(invalid_agents)}")
@@ -2849,30 +2746,31 @@ def run_doctor(
             add("agents:active", "ok", f"{len(agents)} agentes ativos em {ctx.agents_dir}")
 
         if unmatched_triggers:
-            add("agents:triggers", "warn", f"triggers sem estado correspondente em plane.yaml: {', '.join(unmatched_triggers)}")
+            add("agents:triggers", "warn", f"triggers sem estado correspondente em tracker.yaml: {', '.join(unmatched_triggers)}")
         else:
-            add("agents:triggers", "ok", "todos os triggers batem com plane.yaml")
+            add("agents:triggers", "ok", "todos os triggers batem com tracker.yaml")
 
         if missing_templates:
             add("agents:templates", "warn", f"templates não compilados para: {', '.join(missing_templates)} (rode 'devos agents reload')")
         else:
             add("agents:templates", "ok", f"templates compilados em {ctx.templates_dir}")
 
-        if missing_tokens:
-            add(
-                "plane:agent-tokens",
-                "warn",
-                f"tokens ausentes para: {', '.join(missing_tokens)} "
-                "(rode 'devos plane auth set <agente>' ou 'devos plane auth set --default')",
-            )
-        elif token_sources <= {"scoped:default", "legacy:default"}:
-            add("plane:agent-tokens", "ok", "usando token compartilhado (_default)")
-        elif token_sources <= {"env", "plane_api"}:
-            add("plane:agent-tokens", "ok", f"usando token via {', '.join(sorted(token_sources))}")
-        else:
-            add("plane:agent-tokens", "ok", "todos os agentes ativos possuem token no Plane")
+        if adapter is not None:
+            if missing_tokens:
+                add(
+                    "tracker:agent-tokens",
+                    "warn",
+                    f"tokens ausentes para: {', '.join(missing_tokens)} "
+                    "(rode 'devos tracker auth set <agente>' ou 'devos tracker auth set --default')",
+                )
+            elif token_sources <= {"scoped:default"}:
+                add("tracker:agent-tokens", "ok", "usando token compartilhado (_default)")
+            elif token_sources <= {"env", "plane_api"}:
+                add("tracker:agent-tokens", "ok", f"usando token via {', '.join(sorted(token_sources))}")
+            else:
+                add("tracker:agent-tokens", "ok", "todos os agentes ativos possuem token no tracker")
 
-    # 6. Skills & broken symlinks
+    # 7. Skills & broken symlinks
     missing_skills: set[str] = set()
     for ag in agents:
         _, miss = resolve_agent_skills(ctx, ag["name"], ag["raw"])
@@ -2890,7 +2788,7 @@ def run_doctor(
         else:
             add("skills:symlinks", "ok", "sem symlinks quebrados em .agents/skills/")
 
-    # 7. Playbooks
+    # 8. Playbooks
     active_pbs, missing_pbs = resolve_project_playbooks(ctx)
     if missing_pbs:
         add("playbooks", "warn", f"playbooks ausentes: {', '.join(missing_pbs)}")
@@ -2899,61 +2797,45 @@ def run_doctor(
     else:
         add("playbooks", "ok", "nenhum playbook específico configurado (opcional em .devos/playbooks/)")
 
-    # 8. Optional live checks
-    if live_checks:
-        plane_env = build_planecli_env(ctx)
-        if shutil.which("planecli"):
-            try:
-                r = subprocess.run(
-                    ["planecli", "--no-cache", "whoami"],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                    timeout=8,
-                    env=plane_env,
+    # 9. Optional live checks (all via TrackerAdapter)
+    if live_checks and adapter is not None:
+        try:
+            auth = adapter.check_auth()
+            if auth.ok:
+                add("live:tracker-api", "ok", f"{auth.detail} (base_url={base_url_disp}, workspace={ws_disp})")
+            else:
+                add(
+                    "live:tracker-api",
+                    "warn",
+                    f"tracker não autenticado ou inacessível: {auth.detail} (base_url={base_url_disp}, workspace={ws_disp})",
                 )
-                if r.returncode == 0:
-                    who = (r.stdout.strip().splitlines() or ["autenticado"])[0]
-                    add("live:plane-api", "ok", f"{who} (base_url={base_url_disp}, workspace={ws_disp})")
+        except Exception as exc:
+            add("live:tracker-api", "warn", f"erro ao consultar o tracker: {str(exc)[:120]}")
+
+        if ctx.tracker_project:
+            try:
+                ok, detail = adapter.check_project()
+                if ok:
+                    add(
+                        "live:tracker-project",
+                        "ok",
+                        f"projeto '{ctx.tracker_project}' acessível (base_url={base_url_disp}, workspace={ws_disp})",
+                    )
                 else:
                     add(
-                        "live:plane-api",
+                        "live:tracker-project",
                         "warn",
-                        f"planecli não autenticado ou Plane inacessível (base_url={base_url_disp}, workspace={ws_disp})",
+                        f"projeto '{ctx.tracker_project}' não encontrado ou inacessível no tracker: {detail}",
                     )
-            except Exception:
-                add("live:plane-api", "warn", "timeout ou erro ao consultar planecli whoami")
+            except Exception as exc:
+                add("live:tracker-project", "warn", f"erro ao consultar projeto no tracker: {str(exc)[:120]}")
 
-            if ctx.plane_project:
-                try:
-                    rp = subprocess.run(
-                        ["planecli", "--no-cache", "project", "show", ctx.plane_project, "--json"],
-                        capture_output=True,
-                        text=True,
-                        check=False,
-                        timeout=8,
-                        env=plane_env,
-                    )
-                    if rp.returncode == 0:
-                        add(
-                            "live:plane-project",
-                            "ok",
-                            f"projeto '{ctx.plane_project}' acessível (base_url={base_url_disp}, workspace={ws_disp})",
-                        )
-                    else:
-                        add(
-                            "live:plane-project",
-                            "warn",
-                            f"projeto '{ctx.plane_project}' não encontrado ou inacessível na instância Plane",
-                        )
-                except Exception:
-                    add("live:plane-project", "warn", "timeout ou erro ao consultar projeto no Plane")
-
-        if check_sandbox and shutil.which("docker"):
-            if _docker_plane_running(container):
-                add("live:plane-docker", "ok", f"container '{container}' rodando")
-            else:
-                add("live:plane-docker", "warn", f"container '{container}' não está rodando (ou inacessível)")
+    # 10. Optional local E2E sandbox (Docker Compose)
+    if check_sandbox and shutil.which("docker"):
+        if _docker_plane_running(container):
+            add("live:plane-docker", "ok", f"container '{container}' rodando")
+        else:
+            add("live:plane-docker", "warn", f"container '{container}' não está rodando (ou inacessível)")
 
     summary = {
         "ok": sum(1 for c in checks if c["status"] == "ok"),
@@ -2964,7 +2846,7 @@ def run_doctor(
 
 
 def _cmd_doctor(args: argparse.Namespace) -> int:
-    ctx = resolve_project_context(args.devos_home, args.repo, force_global=args.global_mode)
+    ctx = _ctx_from_args(args)
     report = run_doctor(
         ctx,
         container=args.container,
@@ -2988,58 +2870,75 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     return 1 if report["summary"]["error"] > 0 else 0
 
 
-def _cmd_plane_show(args: argparse.Namespace) -> int:
-    ctx = resolve_project_context(args.devos_home, args.repo, force_global=args.global_mode)
-    print(f"Arquivo: {ctx.plane_yaml_path}")
+def _adapter_or_exit(ctx: ProjectContext) -> tracker_adapter.TrackerAdapter | None:
+    try:
+        return get_tracker(ctx)
+    except (NotImplementedError, ValueError) as exc:
+        print(f"Erro: {exc}", file=sys.stderr)
+        return None
+
+
+def _cmd_tracker_show(args: argparse.Namespace) -> int:
+    ctx = _ctx_from_args(args)
+    if args.json_out:
+        print(
+            json.dumps(
+                {"path": str(ctx.tracker_yaml_path), "spec": load_tracker_spec(ctx)},
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+        return 0
+    print(f"Arquivo: {ctx.tracker_yaml_path}")
     print("")
-    print(render_plane_protocol_section(ctx))
+    print(render_tracker_protocol_section(ctx))
     return 0
 
 
-def _cmd_plane_apply(args: argparse.Namespace) -> int:
-    ctx = resolve_project_context(args.devos_home, args.repo, force_global=args.global_mode)
-    return apply_plane_structure(
+def _cmd_tracker_apply(args: argparse.Namespace) -> int:
+    ctx = _ctx_from_args(args)
+    return apply_tracker_structure(
         ctx,
         project_override=args.project or "",
-        container=args.container,
         dry_run=args.dry_run,
         auto_yes=args.yes,
     )
 
 
-def _cmd_plane_pull(args: argparse.Namespace) -> int:
-    ctx = resolve_project_context(args.devos_home, args.repo, force_global=args.global_mode)
-    return pull_plane_structure(
-        ctx,
-        project_override=args.project or "",
-        container=args.container,
-        auto_yes=args.yes,
-    )
+def _cmd_tracker_pull(args: argparse.Namespace) -> int:
+    ctx = _ctx_from_args(args)
+    return pull_tracker_structure(ctx, project_override=args.project or "", auto_yes=args.yes)
 
 
-def _cmd_plane_env(args: argparse.Namespace) -> int:
-    ctx = resolve_project_context(args.devos_home, args.repo, force_global=args.global_mode)
-    resolved = resolve_plane_env(
-        ctx,
-        agent_name=args.agent,
-        base_agent=args.base_agent,
-        plane_email=args.plane_email,
-        base_url_override=args.base_url,
-        workspace_override=args.workspace,
-    )
+def _cmd_tracker_env(args: argparse.Namespace) -> int:
+    ctx = _ctx_from_args(args)
+    try:
+        resolved = resolve_tracker_env(
+            ctx,
+            agent_name=args.agent,
+            base_agent=args.base_agent,
+            email=args.email,
+            base_url_override=args.base_url,
+            workspace_override=args.workspace,
+        )
+    except (NotImplementedError, ValueError) as exc:
+        print(f"Erro: {exc}", file=sys.stderr)
+        return 1
     if args.shell:
-        for key in ("PLANE_BASE_URL", "PLANE_WORKSPACE"):
-            if resolved[key]:
-                print(f"export {key}={shlex.quote(resolved[key])}")
-        if resolved["PLANE_API_KEY"] and resolved["token_source"] != "env":
-            print(f"export PLANE_API_KEY={shlex.quote(resolved['PLANE_API_KEY'])}")
+        env_vars = resolved.get("env") or {}
+        for key, val in env_vars.items():
+            if not val:
+                continue
+            if key.endswith("API_KEY") and resolved.get("token_source") == "env":
+                continue
+            print(f"export {key}={shlex.quote(str(val))}")
         return 0
     print(json.dumps(resolved, indent=2, ensure_ascii=False))
     return 0
 
 
-def _cmd_plane_auth_set(args: argparse.Namespace) -> int:
-    ctx = resolve_project_context(args.devos_home, args.repo, force_global=args.global_mode)
+def _cmd_tracker_auth_set(args: argparse.Namespace) -> int:
+    ctx = _ctx_from_args(args)
     raw_agent = (args.agent or "").strip()
     is_default = bool(args.is_default or raw_agent.lower() == "default")
     agent = "" if raw_agent.lower() == "default" else raw_agent
@@ -3051,12 +2950,12 @@ def _cmd_plane_auth_set(args: argparse.Namespace) -> int:
         print("Erro: informe o nome do agente ou use --default.", file=sys.stderr)
         return 1
 
-    resolved_meta = resolve_plane_env(
-        ctx,
-        base_url_override=args.base_url,
-        workspace_override=args.workspace,
+    adapter = _adapter_or_exit(ctx)
+    if adapter is None:
+        return 1
+    instance_key = str(
+        adapter.resolve_env(base_url_override=args.base_url, workspace_override=args.workspace)["instance_key"]
     )
-    instance_key = resolved_meta["instance_key"]
 
     if args.token is not None:
         token = args.token.strip()
@@ -3065,7 +2964,7 @@ def _cmd_plane_auth_set(args: argparse.Namespace) -> int:
     elif sys.stdin.isatty():
         label = "_default" if is_default else agent
         try:
-            token = getpass.getpass(f"Token da API do Plane para '{label}' ({instance_key}): ").strip()
+            token = getpass.getpass(f"Token da API do tracker para '{label}' ({instance_key}): ").strip()
         except (EOFError, KeyboardInterrupt):
             print("")
             return 1
@@ -3080,90 +2979,66 @@ def _cmd_plane_auth_set(args: argparse.Namespace) -> int:
         print("Erro: token vazio não pode ser salvo.", file=sys.stderr)
         return 1
 
-    secrets_dir = ctx.devos_home / "secrets"
-    tokens_dir = _plane_tokens_base_dir(ctx)
-    instances_dir = tokens_dir / "instances"
-    instance_dir = instances_dir / instance_key
-    for d in (secrets_dir, tokens_dir, instances_dir, instance_dir):
-        _ensure_private_dir(d)
-
-    if is_default:
-        target_file = instance_dir / "_default.token"
-    else:
-        email = (args.email or "").strip()
-        if not email:
-            _, email = _infer_agent_email(ctx, base_agent=agent)
-        if email:
-            by_email_dir = instance_dir / "by-email"
-            _ensure_private_dir(by_email_dir)
-            target_file = by_email_dir / f"{sanitize_email_key(email)}.token"
-        else:
-            target_file = instance_dir / f"{agent}.token"
-
-    target_file.write_text(token + "\n", encoding="utf-8")
     try:
-        os.chmod(target_file, 0o600)
-    except OSError:
-        pass
+        target_file, instance_key = adapter.set_token(
+            token=token,
+            is_default=is_default,
+            agent=agent,
+            email=(args.email or "").strip(),
+            base_url_override=args.base_url,
+            workspace_override=args.workspace,
+        )
+    except ValueError as exc:
+        print(f"Erro: {exc}", file=sys.stderr)
+        return 1
 
     print(f"==> Token salvo em {target_file} (instância={instance_key})")
 
     if args.check:
-        if not shutil.which("planecli"):
-            print("Erro: planecli não encontrado no PATH para validar token.", file=sys.stderr)
-            return 1
-        env = build_planecli_env(
-            ctx,
+        res = adapter.check_auth(
             api_key=token,
             base_url_override=args.base_url,
             workspace_override=args.workspace,
         )
-        try:
-            r = subprocess.run(
-                ["planecli", "--no-cache", "whoami"],
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=8,
-                env=env,
-            )
-        except Exception as exc:
-            print(f"  [check erro] falha ao executar planecli whoami: {exc}", file=sys.stderr)
-            return 1
-        if r.returncode == 0:
-            who = (r.stdout.strip().splitlines() or ["autenticado"])[0]
-            print(f"  [check ok] {who}")
+        if res.ok:
+            print(f"  [check ok] {res.detail}")
         else:
-            err_msg = (r.stderr or r.stdout).strip()[:200] or "falha na autenticação"
-            print(f"  [check erro] {err_msg}", file=sys.stderr)
+            print(f"  [check erro] {res.detail}", file=sys.stderr)
             return 1
 
     return 0
 
 
-def _cmd_plane_auth_status(args: argparse.Namespace) -> int:
-    ctx = resolve_project_context(args.devos_home, args.repo, force_global=args.global_mode)
-    default_res = resolve_plane_env(
-        ctx,
-        base_url_override=args.base_url,
-        workspace_override=args.workspace,
-    )
-    base_url = default_res["PLANE_BASE_URL"]
-    workspace = default_res["PLANE_WORKSPACE"]
-    instance_key = default_res["instance_key"]
+def _cmd_tracker_auth_status(args: argparse.Namespace) -> int:
+    ctx = _ctx_from_args(args)
+    adapter = _adapter_or_exit(ctx)
+    if adapter is None:
+        return 1
+    default_res = adapter.resolve_env(base_url_override=args.base_url, workspace_override=args.workspace)
+    instance_key = str(default_res["instance_key"])
+    base_url = str(default_res.get("PLANE_BASE_URL") or (default_res.get("env") or {}).get("PLANE_BASE_URL") or "")
+    workspace = str(default_res.get("PLANE_WORKSPACE") or (default_res.get("env") or {}).get("PLANE_WORKSPACE") or "")
+    base_url = base_url or ctx.effective_tracker_base_url
+    workspace = workspace or ctx.effective_tracker_workspace
 
-    tokens_dir = _plane_tokens_base_dir(ctx)
-    scoped_default_file = tokens_dir / "instances" / instance_key / "_default.token"
-    legacy_default_file = tokens_dir / "_default.token"
+    tokens_dir_fn = getattr(adapter, "tokens_base_dir", None)
+    scoped_default_file = (
+        Path(tokens_dir_fn()) / "instances" / instance_key / "_default.token" if callable(tokens_dir_fn) else None
+    )
+
+    def _has_key(res: dict[str, Any]) -> bool:
+        return res.get("token_source", "missing") != "missing"
+
+    def _api_key(res: dict[str, Any]) -> str:
+        return str((res.get("env") or {}).get("PLANE_API_KEY") or res.get("PLANE_API_KEY") or "")
 
     agents = load_agents(ctx, include_disabled=False)
     agent_rows: list[dict[str, Any]] = []
     for ag in agents:
-        email = ag["plane_user"]["email"]
-        res = resolve_plane_env(
-            ctx,
+        email = ag["tracker_user"]["email"]
+        res = adapter.resolve_env(
             base_agent=ag["name"],
-            plane_email=email,
+            email=email,
             base_url_override=args.base_url,
             workspace_override=args.workspace,
         )
@@ -3173,53 +3048,32 @@ def _cmd_plane_auth_status(args: argparse.Namespace) -> int:
                 "email": email,
                 "token_source": res["token_source"],
                 "token_file": res["token_file"],
-                "has_token": bool(res["PLANE_API_KEY"]),
-                "_api_key": res["PLANE_API_KEY"],
+                "has_token": _has_key(res),
+                "_api_key": _api_key(res),
             }
         )
 
     check_errors = False
-    any_resolved = bool(default_res["PLANE_API_KEY"]) or any(r["has_token"] for r in agent_rows)
+    any_resolved = _has_key(default_res) or any(r["has_token"] for r in agent_rows)
 
     if args.check:
-        whoami_cache: dict[str, tuple[str, str]] = {}
+        auth_cache: dict[str, tuple[str, str]] = {}
 
         def _validate_tok(tok: str) -> tuple[str, str]:
             if not tok:
                 return "sem token", "-"
-            if tok in whoami_cache:
-                return whoami_cache[tok]
-            if not shutil.which("planecli"):
-                res_pair = ("erro", "planecli não encontrado no PATH")
-                whoami_cache[tok] = res_pair
-                return res_pair
-            env = build_planecli_env(
-                ctx,
+            if tok in auth_cache:
+                return auth_cache[tok]
+            result = adapter.check_auth(
                 api_key=tok,
                 base_url_override=args.base_url,
                 workspace_override=args.workspace,
             )
-            try:
-                r = subprocess.run(
-                    ["planecli", "--no-cache", "whoami"],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                    timeout=8,
-                    env=env,
-                )
-                if r.returncode == 0:
-                    who = (r.stdout.strip().splitlines() or ["autenticado"])[0]
-                    res_pair = ("ok", who)
-                else:
-                    msg = (r.stderr or r.stdout).strip().splitlines()
-                    res_pair = ("erro", (msg[0] if msg else "falha na autenticação")[:120])
-            except Exception as exc:
-                res_pair = ("erro", str(exc)[:120])
-            whoami_cache[tok] = res_pair
-            return res_pair
+            pair = ("ok" if result.ok else "erro", result.detail)
+            auth_cache[tok] = pair
+            return pair
 
-        def_status, def_detail = _validate_tok(default_res["PLANE_API_KEY"])
+        def_status, def_detail = _validate_tok(_api_key(default_res))
         if def_status == "erro":
             check_errors = True
 
@@ -3234,13 +3088,13 @@ def _cmd_plane_auth_status(args: argparse.Namespace) -> int:
 
     clean_rows = [{k: v for k, v in r.items() if k != "_api_key"} for r in agent_rows]
     payload: dict[str, Any] = {
+        "provider": adapter.provider,
         "base_url": base_url,
         "workspace": workspace,
         "instance_key": instance_key,
         "default_token": {
-            "scoped_exists": scoped_default_file.is_file(),
-            "scoped_path": str(scoped_default_file),
-            "legacy_exists": legacy_default_file.is_file(),
+            "scoped_exists": bool(scoped_default_file and scoped_default_file.is_file()),
+            "scoped_path": str(scoped_default_file) if scoped_default_file else "",
             "token_source": default_res["token_source"],
             "token_file": default_res["token_file"],
         },
@@ -3254,14 +3108,13 @@ def _cmd_plane_auth_status(args: argparse.Namespace) -> int:
         print(json.dumps(payload, indent=2, ensure_ascii=False))
     else:
         print(
-            f"Instância Plane: base_url={base_url or '(padrão)'} | "
+            f"Instância do tracker ({adapter.provider}): base_url={base_url or '(padrão)'} | "
             f"workspace={workspace or '(padrão)'} | instance_key={instance_key}"
         )
-        def_state = (
-            f"presente ({scoped_default_file})"
-            if scoped_default_file.is_file()
-            else f"ausente (fallback atual: {default_res['token_source']})"
-        )
+        if scoped_default_file and scoped_default_file.is_file():
+            def_state = f"presente ({scoped_default_file})"
+        else:
+            def_state = f"ausente (fallback atual: {default_res['token_source']})"
         if args.check and def_status:
             def_state += f" -> {def_status} ({def_detail})"
         print(f"Token _default (instância): {def_state}")
@@ -3285,8 +3138,8 @@ def _cmd_plane_auth_status(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_plane_auth_remove(args: argparse.Namespace) -> int:
-    ctx = resolve_project_context(args.devos_home, args.repo, force_global=args.global_mode)
+def _cmd_tracker_auth_remove(args: argparse.Namespace) -> int:
+    ctx = _ctx_from_args(args)
     raw_agent = (args.agent or "").strip()
     is_default = bool(args.is_default or raw_agent.lower() == "default")
     agent = "" if raw_agent.lower() == "default" else raw_agent
@@ -3298,31 +3151,24 @@ def _cmd_plane_auth_remove(args: argparse.Namespace) -> int:
         print("Erro: informe o nome do agente ou use --default.", file=sys.stderr)
         return 1
 
-    instance_key = resolve_plane_env(
-        ctx,
-        base_url_override=args.base_url,
-        workspace_override=args.workspace,
-    )["instance_key"]
-    instance_dir = _plane_tokens_base_dir(ctx) / "instances" / instance_key
-
-    candidates: list[Path] = []
-    if is_default:
-        candidates.append(instance_dir / "_default.token")
-    else:
-        explicit_email = (args.email or "").strip()
-        if explicit_email:
-            candidates.append(instance_dir / "by-email" / f"{sanitize_email_key(explicit_email)}.token")
-        else:
-            _, inferred_email = _infer_agent_email(ctx, base_agent=agent)
-            if inferred_email:
-                candidates.append(instance_dir / "by-email" / f"{sanitize_email_key(inferred_email)}.token")
-            candidates.append(instance_dir / f"{agent}.token")
-
-    removed: list[Path] = []
-    for cand in candidates:
-        if cand.is_file():
-            cand.unlink()
-            removed.append(cand)
+    adapter = _adapter_or_exit(ctx)
+    if adapter is None:
+        return 1
+    inferred_email = ""
+    if not is_default and not (args.email or "").strip():
+        _, inferred_email = _infer_agent_email(ctx, base_agent=agent)
+    try:
+        removed, instance_key = adapter.remove_token(
+            is_default=is_default,
+            agent=agent,
+            email=(args.email or "").strip(),
+            inferred_email=inferred_email,
+            base_url_override=args.base_url,
+            workspace_override=args.workspace,
+        )
+    except ValueError as exc:
+        print(f"Erro: {exc}", file=sys.stderr)
+        return 1
 
     if removed:
         for p in removed:
@@ -3332,13 +3178,165 @@ def _cmd_plane_auth_remove(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_tracker_issue(args: argparse.Namespace) -> int:
+    ctx = _ctx_from_args(args)
+    adapter = _adapter_or_exit(ctx)
+    if adapter is None:
+        return 1
+    issue = adapter.get_issue(args.issue_id)
+    if issue is None:
+        print(f"Erro: card '{args.issue_id}' não encontrado no tracker.", file=sys.stderr)
+        return 1
+    if args.json_out:
+        print(json.dumps(issue.to_dict(), indent=2, ensure_ascii=False))
+        return 0
+    print(f"{issue.id}: {issue.title}")
+    print(f"  Estado:   {issue.state}" + (f" ({issue.state_group})" if issue.state_group else ""))
+    print(f"  Projeto:  {issue.project or '-'}")
+    print(f"  Labels:   {', '.join(issue.labels) or '-'}")
+    if issue.url:
+        print(f"  URL:      {issue.url}")
+    if issue.description:
+        print("")
+        print(issue.description)
+    return 0
+
+
+def _cmd_tracker_board(args: argparse.Namespace) -> int:
+    ctx = _ctx_from_args(args)
+    adapter = _adapter_or_exit(ctx)
+    if adapter is None:
+        return 1
+    issues = adapter.list_issues(project_override=args.project or "", state=args.state or "")
+    if args.json_out:
+        print(json.dumps([i.to_dict() for i in issues], indent=2, ensure_ascii=False))
+        return 0
+
+    order: list[str] = [
+        str(s.get("name") or "").strip()
+        for s in (load_tracker_spec(ctx).get("states") or [])
+        if isinstance(s, dict) and s.get("name")
+    ]
+    grouped: dict[str, list[Any]] = {}
+    for issue in issues:
+        grouped.setdefault(issue.state or "(sem estado)", []).append(issue)
+    names = [n for n in order if n in grouped] + [n for n in grouped if n not in order]
+    if not names:
+        print("(nenhum card encontrado)")
+        return 0
+    for name in names:
+        items = grouped[name]
+        print(f"## {name} ({len(items)})")
+        for issue in items:
+            lbl = f" [{', '.join(issue.labels)}]" if issue.labels else ""
+            print(f"  - {issue.id}: {issue.title}{lbl}")
+        print("")
+    return 0
+
+
+def _cmd_docs_ls(args: argparse.Namespace) -> int:
+    ctx = _ctx_from_args(args)
+    try:
+        records = get_docs(ctx).list_docs(kind=args.kind or "")
+    except (NotImplementedError, ValueError, RuntimeError) as exc:
+        print(f"Erro: {exc}", file=sys.stderr)
+        return 1
+    if args.json_out:
+        print(json.dumps([r.to_dict() for r in records], indent=2, ensure_ascii=False))
+        return 0
+    if not records:
+        print("(nenhum documento encontrado)")
+        return 0
+    print(f"{'KIND':<8} {'ID':<36} {'ISSUE':<12} {'TÍTULO / CAMINHO'}")
+    print("-" * 110)
+    for r in records:
+        print(f"{r.kind:<8} {r.id:<36} {r.issue_id or '-':<12} {r.title} — {r.path_or_url}")
+    return 0
+
+
+def _cmd_docs_publish(args: argparse.Namespace) -> int:
+    ctx = _ctx_from_args(args)
+    sources = [bool(args.file), args.content is not None, bool(args.stdin)]
+    if sum(sources) != 1:
+        print("Erro: informe exatamente uma fonte de conteúdo: --file, --content ou --stdin.", file=sys.stderr)
+        return 1
+    if args.file:
+        try:
+            content = Path(args.file).read_text(encoding="utf-8")
+        except OSError as exc:
+            print(f"Erro: não foi possível ler '{args.file}': {exc}", file=sys.stderr)
+            return 1
+    elif args.content is not None:
+        content = args.content
+    else:
+        content = sys.stdin.read()
+    if not content.strip():
+        print("Erro: conteúdo vazio.", file=sys.stderr)
+        return 1
+    try:
+        record = get_docs(ctx).publish(
+            title=args.title,
+            content=content,
+            kind=args.kind,
+            slug=args.slug or "",
+            issue_id=args.issue or "",
+        )
+    except (NotImplementedError, ValueError, RuntimeError) as exc:
+        print(f"Erro: {exc}", file=sys.stderr)
+        return 1
+    if args.json_out:
+        print(json.dumps(record.to_dict(), indent=2, ensure_ascii=False))
+    else:
+        print(f"==> Documento publicado ({record.provider}): {record.path_or_url}")
+    return 0
+
+
+def _cmd_docs_read(args: argparse.Namespace) -> int:
+    ctx = _ctx_from_args(args)
+    try:
+        text = get_docs(ctx).read(args.ref)
+    except (NotImplementedError, ValueError, RuntimeError) as exc:
+        print(f"Erro: {exc}", file=sys.stderr)
+        return 1
+    if text is None:
+        print(f"Erro: documento '{args.ref}' não encontrado.", file=sys.stderr)
+        return 1
+    sys.stdout.write(text if text.endswith("\n") else text + "\n")
+    return 0
+
+
 def _cmd_skills_ls(args: argparse.Namespace) -> int:
-    ctx = resolve_project_context(args.devos_home, args.repo, force_global=args.global_mode)
+    ctx = _ctx_from_args(args)
     spec = load_skills_spec(ctx)
+    base_names = resolve_project_skill_names(ctx)
+
+    if args.json_out:
+        project_skills = []
+        for n in base_names:
+            entry = resolve_skill_entry(ctx, n)
+            project_skills.append(entry if entry else {"id": n, "source": "missing", "skill_file": ""})
+        per_agent = []
+        for ag in load_agents(ctx, include_disabled=False):
+            sks, miss = resolve_agent_skills(ctx, ag["name"], ag["raw"])
+            per_agent.append({"agent": ag["name"], "skills": [s["id"] for s in sks], "missing": miss})
+        print(
+            json.dumps(
+                {
+                    "scope": "project" if ctx.has_devos_dir else "global",
+                    "config": str(ctx.skills_yaml_path),
+                    "sync_to_repo": bool(spec.get("sync_to_repo", True)),
+                    "skills": project_skills,
+                    "agents": per_agent,
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+        return 0
+
     scope = f"PROJETO '{ctx.project_slug}'" if ctx.has_devos_dir else "GLOBAL"
     print(f"Escopo: {scope} | Config: {ctx.skills_yaml_path} | sync_to_repo={spec.get('sync_to_repo', True)}")
     print("")
-    base_names = resolve_project_skill_names(ctx)
     print(f"{'SKILL':<24} {'ORIGEM':<10} {'CAMINHO'}")
     print("-" * 90)
     for n in base_names:
@@ -3358,7 +3356,7 @@ def _cmd_skills_ls(args: argparse.Namespace) -> int:
 
 
 def _cmd_skills_sync(args: argparse.Namespace) -> int:
-    ctx = resolve_project_context(args.devos_home, args.repo, force_global=args.global_mode)
+    ctx = _ctx_from_args(args)
     target = Path(args.target).resolve() if args.target else None
     res = sync_repo_skills(ctx, target_repo_dir=target)
     if res.get("skipped"):
@@ -3390,6 +3388,9 @@ def main() -> int:
 
     sub = parser.add_subparsers(dest="cmd", required=True)
 
+    def add_json(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--json", dest="json_out", action="store_true")
+
     p_ctx = sub.add_parser("context")
     p_ctx.add_argument("--key", default="")
     p_ctx.set_defaults(func=_cmd_context)
@@ -3399,18 +3400,20 @@ def main() -> int:
 
     p_init = sub.add_parser("init")
     p_init.add_argument("-p", "--project", default="")
+    p_init.add_argument("--provider", default=None)
     p_init.add_argument("--base-url", default=None)
     p_init.add_argument("--workspace", default=None)
+    p_init.add_argument("--docs-provider", default=None)
+    p_init.add_argument("--docs-dir", default=None)
     p_init.add_argument("--base-branch", default="")
     p_init.add_argument("--test-cmd", default=None)
     p_init.add_argument("--lint-cmd", default=None)
     p_init.add_argument("--build-cmd", default=None)
     p_init.add_argument("--playbook", dest="playbooks", action="append", default=[])
+    p_init.add_argument("--use-default-tracker", action="store_true")
     p_init.add_argument("--force", action="store_true")
-    p_init.add_argument("--use-default-plane", action="store_true")
-    p_init.add_argument("-c", "--container", default=os.environ.get("PLANE_API_CONTAINER", "plane-api-1"))
     p_init.add_argument("--quiet", action="store_true")
-    p_init.add_argument("--json", dest="json_out", action="store_true")
+    add_json(p_init)
     p_init.set_defaults(func=_cmd_init)
 
     p_upg = sub.add_parser("upgrade-registered")
@@ -3420,10 +3423,11 @@ def main() -> int:
     p_res = sub.add_parser("resolve-agent")
     p_res.add_argument("mode", choices=["by-name", "by-state"])
     p_res.add_argument("query")
-    p_res.add_argument("--json", dest="json_out", action="store_true")
+    add_json(p_res)
     p_res.set_defaults(func=_cmd_resolve_agent)
 
     p_als = sub.add_parser("agents-ls")
+    add_json(p_als)
     p_als.set_defaults(func=_cmd_agents_ls)
 
     p_aj = sub.add_parser("agents-json")
@@ -3435,86 +3439,113 @@ def main() -> int:
     p_gate.set_defaults(func=_cmd_check_gate)
 
     p_pls = sub.add_parser("playbooks-ls")
+    add_json(p_pls)
     p_pls.set_defaults(func=_cmd_playbooks_ls)
 
-    p_doc = sub.add_parser("doctor")
-    p_doc.add_argument("-c", "--container", default=os.environ.get("PLANE_API_CONTAINER", "plane-api-1"))
-    p_doc.add_argument("--no-live", action="store_true")
-    p_doc.add_argument("--sandbox", "--check-docker", dest="check_sandbox", action="store_true")
-    p_doc.add_argument("--json", dest="json_out", action="store_true")
-    p_doc.set_defaults(func=_cmd_doctor)
-
-    p_penv = sub.add_parser("plane-env")
-    p_penv.add_argument("--agent", default="")
-    p_penv.add_argument("--base-agent", default="")
-    p_penv.add_argument("--plane-email", default="")
-    p_penv.add_argument("--base-url", default="")
-    p_penv.add_argument("--workspace", default="")
-    p_penv.add_argument("--shell", action="store_true")
-    p_penv.add_argument("--json", dest="json_out", action="store_true")
-    p_penv.set_defaults(func=_cmd_plane_env)
-
-    p_paset = sub.add_parser("plane-auth-set")
-    p_paset.add_argument("agent", nargs="?", default="")
-    p_paset.add_argument("--default", dest="is_default", action="store_true")
-    p_paset.add_argument("--email", default="")
-    p_paset.add_argument("--token", default=None)
-    p_paset.add_argument("--token-stdin", action="store_true")
-    p_paset.add_argument("--base-url", default="")
-    p_paset.add_argument("--workspace", default="")
-    p_paset.add_argument("--check", action="store_true")
-    p_paset.set_defaults(func=_cmd_plane_auth_set)
-
-    p_past = sub.add_parser("plane-auth-status")
-    p_past.add_argument("--check", action="store_true")
-    p_past.add_argument("--base-url", default="")
-    p_past.add_argument("--workspace", default="")
-    p_past.add_argument("--json", dest="json_out", action="store_true")
-    p_past.set_defaults(func=_cmd_plane_auth_status)
-
-    p_parm = sub.add_parser("plane-auth-remove")
-    p_parm.add_argument("agent", nargs="?", default="")
-    p_parm.add_argument("--default", dest="is_default", action="store_true")
-    p_parm.add_argument("--email", default="")
-    p_parm.add_argument("--base-url", default="")
-    p_parm.add_argument("--workspace", default="")
-    p_parm.set_defaults(func=_cmd_plane_auth_remove)
-
-    p_pshow = sub.add_parser("plane-show")
-    p_pshow.set_defaults(func=_cmd_plane_show)
-
-    p_papply = sub.add_parser("plane-apply")
-    p_papply.add_argument("-p", "--project", default="")
-    p_papply.add_argument("-c", "--container", default=os.environ.get("PLANE_API_CONTAINER", "plane-api-1"))
-    p_papply.add_argument("--dry-run", "--plan", dest="dry_run", action="store_true")
-    p_papply.add_argument("--yes", "-y", action="store_true")
-    p_papply.set_defaults(func=_cmd_plane_apply)
-
-    p_psync = sub.add_parser("plane-sync-structure")
-    p_psync.add_argument("-p", "--project", default="")
-    p_psync.add_argument("-c", "--container", default=os.environ.get("PLANE_API_CONTAINER", "plane-api-1"))
-    p_psync.add_argument("--dry-run", "--plan", dest="dry_run", action="store_true")
-    p_psync.add_argument("--yes", "-y", action="store_true")
-    p_psync.set_defaults(func=_cmd_plane_apply)
-
-    p_ppull = sub.add_parser("plane-pull")
-    p_ppull.add_argument("-p", "--project", default="")
-    p_ppull.add_argument("-c", "--container", default=os.environ.get("PLANE_API_CONTAINER", "plane-api-1"))
-    p_ppull.add_argument("--yes", "-y", action="store_true")
-    p_ppull.set_defaults(func=_cmd_plane_pull)
-
     p_sls = sub.add_parser("skills-ls")
+    add_json(p_sls)
     p_sls.set_defaults(func=_cmd_skills_ls)
 
     p_ssync = sub.add_parser("skills-sync")
     p_ssync.add_argument("--target", default="")
     p_ssync.set_defaults(func=_cmd_skills_sync)
 
+    p_doc = sub.add_parser("doctor")
+    p_doc.add_argument("-c", "--container", default=os.environ.get("PLANE_API_CONTAINER", "plane-api-1"))
+    p_doc.add_argument("--no-live", action="store_true")
+    p_doc.add_argument("--sandbox", "--check-docker", dest="check_sandbox", action="store_true")
+    add_json(p_doc)
+    p_doc.set_defaults(func=_cmd_doctor)
+
     p_rmod = sub.add_parser("resolve-model")
     p_rmod.add_argument("agent_name")
     p_rmod.add_argument("base_agent")
     p_rmod.add_argument("--fallback", dest="is_fallback", action="store_true")
     p_rmod.set_defaults(func=_cmd_resolve_model)
+
+    # -- tracker ---------------------------------------------------------------
+    p_tenv = sub.add_parser("tracker-env")
+    p_tenv.add_argument("--agent", default="")
+    p_tenv.add_argument("--base-agent", default="")
+    p_tenv.add_argument("--email", default="")
+    p_tenv.add_argument("--base-url", default="")
+    p_tenv.add_argument("--workspace", default="")
+    p_tenv.add_argument("--shell", action="store_true")
+    add_json(p_tenv)
+    p_tenv.set_defaults(func=_cmd_tracker_env)
+
+    p_tshow = sub.add_parser("tracker-show")
+    add_json(p_tshow)
+    p_tshow.set_defaults(func=_cmd_tracker_show)
+
+    p_tpull = sub.add_parser("tracker-pull")
+    p_tpull.add_argument("-p", "--project", default="")
+    p_tpull.add_argument("--yes", "-y", action="store_true")
+    p_tpull.set_defaults(func=_cmd_tracker_pull)
+
+    p_tapply = sub.add_parser("tracker-apply")
+    p_tapply.add_argument("-p", "--project", default="")
+    p_tapply.add_argument("--dry-run", "--plan", dest="dry_run", action="store_true")
+    p_tapply.add_argument("--yes", "-y", action="store_true")
+    p_tapply.set_defaults(func=_cmd_tracker_apply)
+
+    p_taset = sub.add_parser("tracker-auth-set")
+    p_taset.add_argument("agent", nargs="?", default="")
+    p_taset.add_argument("--default", dest="is_default", action="store_true")
+    p_taset.add_argument("--email", default="")
+    p_taset.add_argument("--token", default=None)
+    p_taset.add_argument("--token-stdin", action="store_true")
+    p_taset.add_argument("--base-url", default="")
+    p_taset.add_argument("--workspace", default="")
+    p_taset.add_argument("--check", action="store_true")
+    p_taset.set_defaults(func=_cmd_tracker_auth_set)
+
+    p_tast = sub.add_parser("tracker-auth-status")
+    p_tast.add_argument("--check", action="store_true")
+    p_tast.add_argument("--base-url", default="")
+    p_tast.add_argument("--workspace", default="")
+    add_json(p_tast)
+    p_tast.set_defaults(func=_cmd_tracker_auth_status)
+
+    p_tarm = sub.add_parser("tracker-auth-remove")
+    p_tarm.add_argument("agent", nargs="?", default="")
+    p_tarm.add_argument("--default", dest="is_default", action="store_true")
+    p_tarm.add_argument("--email", default="")
+    p_tarm.add_argument("--base-url", default="")
+    p_tarm.add_argument("--workspace", default="")
+    p_tarm.set_defaults(func=_cmd_tracker_auth_remove)
+
+    p_tissue = sub.add_parser("tracker-issue")
+    p_tissue.add_argument("issue_id")
+    add_json(p_tissue)
+    p_tissue.set_defaults(func=_cmd_tracker_issue)
+
+    p_tboard = sub.add_parser("tracker-board")
+    p_tboard.add_argument("-p", "--project", default="")
+    p_tboard.add_argument("--state", default="")
+    add_json(p_tboard)
+    p_tboard.set_defaults(func=_cmd_tracker_board)
+
+    # -- docs ------------------------------------------------------------------
+    p_dls = sub.add_parser("docs-ls")
+    p_dls.add_argument("--kind", default="")
+    add_json(p_dls)
+    p_dls.set_defaults(func=_cmd_docs_ls)
+
+    p_dpub = sub.add_parser("docs-publish")
+    p_dpub.add_argument("--title", required=True)
+    p_dpub.add_argument("--kind", choices=["rfc", "adr", "retro", "spec", "doc"], default="doc")
+    p_dpub.add_argument("--slug", default="")
+    p_dpub.add_argument("--issue", default="")
+    p_dpub.add_argument("--file", default="")
+    p_dpub.add_argument("--content", default=None)
+    p_dpub.add_argument("--stdin", action="store_true")
+    add_json(p_dpub)
+    p_dpub.set_defaults(func=_cmd_docs_publish)
+
+    p_drd = sub.add_parser("docs-read")
+    p_drd.add_argument("ref")
+    p_drd.set_defaults(func=_cmd_docs_read)
 
     args = parser.parse_args()
     return args.func(args)

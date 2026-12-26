@@ -1,6 +1,7 @@
-# yaml-language-server: $schema=../schemas/plane.schema.json
-# Estrutura padrão do Plane por projeto (copiada para .devos/plane.yaml no devos-init)
-# Personalize estados, labels, módulos, estimativas e campos conforme o fluxo do seu projeto.
+# yaml-language-server: $schema=../schemas/tracker.schema.json
+# Estrutura padrão do issue tracker por projeto (copiada para .devos/tracker.yaml no devos-init)
+# Personalize provedor, estados, labels, módulos, estimativas e campos conforme o fluxo do seu projeto.
+provider: plane
 project: ""
 
 features:
@@ -62,7 +63,7 @@ states:
     owner: Humano / SM
     human_gate: true
     gate_note: Sim
-    gate_message: "Card está em 'Blocked'. Leia os comentários no Plane antes de retomar."
+    gate_message: "Card está em 'Blocked'. Leia os comentários no tracker antes de retomar."
     description: Qualquer papel trava aqui e escala pro SM/Humano
   - name: Ready to Merge
     group: started

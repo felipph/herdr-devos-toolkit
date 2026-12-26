@@ -1,8 +1,16 @@
 # herdr-dev-os
 
-Equipe completa de desenvolvimento de software em **Scrum** rodando sobre o **Herdr** (suporte nativo ao **Herdr TUI (`herdr`)** no terminal e ao **Herdr GUI (`hc` / `herdr-app`)**), com o **Plane** (`planecli`) como fonte de verdade (*Source of Truth*) e **git worktrees** para isolamento de código.
+Equipe completa de desenvolvimento de software em **Scrum** rodando sobre o **Herdr** (protocolo nativo no **Herdr TUI (`herdr`)** + suporte limpo ao **Herdr GUI (`hc` / `herdr-app`)**), com **3 portas desacopladas** (**Tracker**, **Docs** e **Memory**) e **git worktrees** para isolamento de código.
 
-A instalação do toolkit prepara os padrões globais (`agents/`, `defaults/plane.yaml`, `defaults/skills.yaml`), enquanto cada projeto alvo mantém sua própria configuração consolidada em **`.devos/`** (agentes, estrutura do Plane, skills e config) — e o workflow sempre obedece à configuração do projeto atual.
+A instalação do toolkit prepara os padrões globais (`agents/`, `defaults/tracker.yaml`, `defaults/skills.yaml`), enquanto cada projeto alvo mantém sua própria configuração consolidada em **`.devos/`** (agentes, estrutura do issue tracker, docs, skills e config) — e o workflow sempre obedece à configuração do projeto atual.
+
+### Arquitetura das 3 Portas
+
+| Porta | Papel | Provedores |
+| :--- | :--- | :--- |
+| **Tracker** (`scripts/tracker_adapter.py`) | Cards, estados (resolvidos por categoria/grupo), labels, comentários e ciclos (`devos tracker ...`) | `plane` (ativo via `planecli`), `github` e `jira` (planejados) |
+| **Docs** (`scripts/docs_adapter.py`) | RFCs, ADRs, retrospectivas e especificações formais (`devos docs ...`) | `repo-markdown` (padrão), `plane-pages` (com fallback Markdown), `confluence` (planejado) |
+| **Memory** (`ai-memory`) | Memória técnica persistente compartilhada entre sessões e harnesses (`devos memory ...`) | `ai-memory` (MCP + wiki Markdown local) |
 
 ## Tutoriais Práticos (Passo a Passo)
 
@@ -30,12 +38,12 @@ herdr-dev-os/
 │   ├── qa.yaml             # QA / Code Reviewer
 │   ├── security.yaml       # Security Reviewer (AppSec, read-only)
 │   └── devops.yaml         # DevOps / SRE
-├── defaults/               # Padrões copiados para .devos/ de novos projetos (devos-init)
-│   ├── plane.yaml          # Estrutura padrão do Plane (estados, labels, módulos, estimativas, campos)
+├── defaults/               # Padrões copiados para .devos/ de novos projetos (devos init)
+│   ├── tracker.yaml        # Estrutura padrão do issue tracker (estados, labels, módulos, estimativas, campos)
 │   └── skills.yaml         # Allowlist padrão de skills por projeto
-├── schemas/                # JSON Schemas oficiais para validação/autocomplete na IDE (agent, plane, skills)
+├── schemas/                # JSON Schemas oficiais para validação/autocomplete na IDE (agent, tracker, skills)
 ├── protocols/              # Regras compartilhadas injetadas nos agentes (sobrescrevíveis em .devos/protocols/)
-│   ├── plane-protocol.md   # Renderiza dinamicamente a estrutura de .devos/plane.yaml
+│   ├── tracker-protocol.md # Renderiza dinamicamente a estrutura de .devos/tracker.yaml e comandos do provedor
 │   ├── git-worktree.md     # Convenção de branches e worktrees
 │   ├── handoff.md          # Comunicação curta via devos send (Herdr TUI e hc) e escalonamento
 │   └── memory-protocol.md  # Uso da memória persistente compartilhada (ai-memory)
@@ -51,14 +59,16 @@ herdr-dev-os/
 │       ├── proxy/{config,data}/
 │       └── logs/{api,worker,beat-worker,migrator}/
 ├── scripts/
-│   ├── devos_lib.py               # Motor de contexto por projeto, migração .devos.toml -> .devos/, Plane e skills
-│   ├── herdr_runtime.py           # Driver unificado para Herdr TUI ('herdr') e Herdr Core/GUI ('hc'/'herdr-app')
-│   ├── install.sh                 # Instala padrões globais + CLIs e migra/atualiza projetos registrados
-│   ├── devos                      # CLI principal (init, manager, run, agents, skills, plane, doctor, ps, send, read, kill)
-│   ├── devos-init.sh              # Inicializa/migra .devos/ no repositório alvo e sincroniza estrutura do Plane
+│   ├── devos_lib.py               # Motor de contexto por projeto, migração para .devos/, CLI tracker-*/docs-* e skills
+│   ├── tracker_adapter.py         # Porta TrackerAdapter (abstração agnóstica + PlaneTrackerAdapter)
+│   ├── docs_adapter.py            # Porta DocsAdapter (RepoMarkdownDocsAdapter + PlanePagesDocsAdapter)
+│   ├── herdr_runtime.py           # Driver unificado: Herdr TUI nativo ('herdr agent ...') + Herdr Core/GUI ('hc'/'herdr-app')
+│   ├── install.sh                 # Instala padrões globais + CLIs e migra projetos registrados (v0.1.0 -> v0.2.0)
+│   ├── devos                      # CLI principal (init, manager, run, tracker, docs, agents, skills, doctor, ps, send, read, kill)
+│   ├── devos-init.sh              # Inicializa/migra .devos/ no repositório alvo e sincroniza estrutura do tracker
 │   ├── worktree.sh                # Helper devos-worktree (create, path, ls, remove) + sync de skills na worktree
-│   ├── run-agent.sh               # Wrapper devos-agent-exec (injeta PLANE_BASE_URL/WORKSPACE/API_KEY e resolve modelo)
-│   └── plane-provision-agents.sh  # Utilitário exclusivo do sandbox Docker local (provisiona usuários/tokens de teste)
+│   ├── run-agent.sh               # Wrapper devos-agent-exec (injeta tracker-env e resolve modelo)
+│   └── plane-provision-agents.sh  # Utilitário exclusivo do sandbox Docker local (tokens com escopo de instância)
 ├── secrets/                # Tokens individuais dos agentes (gitignored, chmod 600)
 ├── templates/              # Templates .md compilados pro Herdr (gitignored)
 └── tools/                  # Ferramentas clonadas localmente, ex: plane-cli (gitignored)
@@ -102,20 +112,21 @@ runner:
 workspace:
   mode: worktree          # "repo" (raiz do repositório) ou "worktree" (isolada por issue)
 
-plane:
-  user:                   # identidade própria do agente no Plane (sem segredos no YAML)
+tracker:
+  user:                   # identidade própria do agente no tracker (sem segredos no YAML)
     email: dev@devos.local
     display_name: Dev Agent
     first_name: Dev
     last_name: Agent
     role: 15              # 20 = Admin, 15 = Member
-  triggers:               # estados do Plane que roteiam para este agente no `devos run`
+  triggers:               # estados do tracker que roteiam para este agente no `devos run`
     - In Progress
 
 protocols:
-  - plane-protocol.md
+  - tracker-protocol.md
   - git-worktree.md
   - handoff.md
+  - memory-protocol.md
 
 prompt: |
   Instruções do papel...
@@ -169,24 +180,24 @@ planecli whoami
 planecli project ls
 ```
 
-Em projetos que usam um workspace ou servidor diferente do `~/.plane_api`, configure `plane.base_url` e `plane.workspace` diretamente em `.devos/config.toml` (ou passe `--base-url` e `--workspace` no `devos init`). O `devos` e o `devos-agent-exec` propagam automaticamente `PLANE_BASE_URL`, `PLANE_WORKSPACE` e `PLANE_API_KEY` do projeto atual.
+Em projetos que usam um workspace ou servidor diferente do `~/.plane_api`, configure `tracker.base_url` e `tracker.workspace` diretamente em `.devos/config.toml` (ou passe `--base-url` e `--workspace` no `devos init`). O `devos` e o `devos-agent-exec` propagam automaticamente `PLANE_BASE_URL`, `PLANE_WORKSPACE` e `PLANE_API_KEY` do projeto atual.
 
-### 3.3. Configurar Credenciais dos Agentes por Instância/Workspace (`devos plane auth`)
+### 3.3. Configurar Credenciais dos Agentes por Instância/Workspace (`devos tracker auth`)
 
-Cada instância/workspace do Plane mantém tokens isolados em `secrets/plane-tokens/instances/<instance_key>/by-email/` (`chmod 600`, gitignored). Você pode configurar **1 token padrão/serviço** para o workspace (fallback controlado) ou **tokens individuais por agente**:
+Cada instância/workspace do tracker mantém tokens isolados em `secrets/plane-tokens/instances/<instance_key>/by-email/` (`chmod 600`, gitignored). Você pode configurar **1 token padrão/serviço** para o workspace (fallback controlado) ou **tokens individuais por agente**:
 
 ```bash
 # Opção A: Token padrão (usuário de serviço ou seu token) para todos os agentes do workspace
-printf '%s\n' "$PLANE_SERVICE_TOKEN" | devos plane auth set --default --token-stdin --check
+printf '%s\n' "$PLANE_SERVICE_TOKEN" | devos tracker auth set --default --token-stdin --check
 
-# Opção B: Tokens individuais por agente (quando cada agente tem conta/PAT próprio no Plane)
-printf '%s\n' "$PO_TOKEN"  | devos plane auth set po  --email po@sua-org.com  --token-stdin --check
-printf '%s\n' "$DEV_TOKEN" | devos plane auth set dev --email dev@sua-org.com --token-stdin --check
+# Opção B: Tokens individuais por agente (quando cada agente tem conta/PAT próprio no tracker)
+printf '%s\n' "$PO_TOKEN"  | devos tracker auth set po  --email po@sua-org.com  --token-stdin --check
+printf '%s\n' "$DEV_TOKEN" | devos tracker auth set dev --email dev@sua-org.com --token-stdin --check
 
 # Validar status e conectividade ao vivo
-devos plane auth status
-devos plane auth check
-devos-agent-exec po planecli --no-cache whoami
+devos tracker auth status
+devos tracker auth check
+devos-agent-exec po -- planecli --no-cache whoami
 ```
 
 ### 3.4. Memória Persistente Compartilhada (`ai-memory`)
@@ -227,22 +238,25 @@ Dentro de qualquer repositório onde você queira usar o time:
 
 ```bash
 cd /caminho/do/seu-projeto
-devos-init -p "NomeDoProjetoNoPlane" \
+devos init -p "NomeDoProjetoNoTracker" \
+  --provider plane \
   --base-url "https://api.plane.so" \
   --workspace "meu-workspace" \
+  --docs-provider repo-markdown \
+  --docs-dir docs \
   --test-cmd "npm test" \
   --lint-cmd "npm run lint" \
-  --sync-plane
+  --sync-tracker
 ```
 
-Isso cria (ou **migra automaticamente** a partir de `.devos.toml`, preservando configurações existentes) a estrutura consolidada `.devos/`:
+Isso cria (ou **migra automaticamente** a partir de versões anteriores como `.devos/plane.yaml` / `.devos.toml`, preservando customizações) a estrutura consolidada `.devos/`:
 
 ```text
 seu-projeto/
 ├── .devos/
-│   ├── config.toml     # Configuração do projeto (plane.base_url/workspace/project, git, commands, models, runtime)
+│   ├── config.toml     # Configuração do projeto (tracker, docs, git, commands, models, runtime)
 │   ├── agents/         # Agentes YAML exclusivos deste projeto (customizáveis livremente)
-│   ├── plane.yaml      # Estados, gates humanos, labels, módulos, estimativas e campos do Plane deste projeto
+│   ├── tracker.yaml    # Estados, gates humanos, labels, módulos, estimativas e campos do tracker
 │   ├── skills.yaml     # Allowlist de skills do projeto (e overrides por agente)
 │   ├── skills/         # Skills locais do projeto (<nome>/SKILL.md)
 │   ├── playbooks/      # Playbooks de stack/arquitetura exclusivos deste projeto (*.md)
@@ -252,11 +266,12 @@ seu-projeto/
 └── .agents/skills/     # Symlinks gerenciados pelo devos para descoberta nativa pelos CLIs
 ```
 
-- **Projetos já existentes no Plane:** ao rodar `devos-init -p "<PROJETO>"`, o instalador verifica automaticamente como o projeto já está configurado no Plane (estados, labels, módulos e features) e **adota o fluxo existente como está** em `.devos/plane.yaml` (sem sobrescrever). Se o projeto for novo, usa `defaults/plane.yaml`.
-- **Aplicando alterações no Plane com segurança:** se você editar `.devos/plane.yaml` (criar/remover status, mudar cores/grupos, labels, módulos ou estimativas), use `devos plane diff` para inspecionar o plano e `devos plane apply` para aplicar — o comando verifica o estado atual no Plane e exige **confirmação explícita** de tudo que será criado, atualizado ou removido (exigindo digitar `aplicar` quando houver remoções).
-- **Customizando agentes e skills:** edite `.devos/agents/*.yaml` ou `.devos/skills.yaml` e rode `devos agents reload` (e `devos plane auth set` / `devos plane auth check` para atualizar/validar tokens no Plane remoto, ou `devos plane sandbox provision-agents` no sandbox local).
-- **Migração automática:** se um projeto já usava `.devos.toml`, rodar `devos-init` (mesmo sem `-p`) ou `./scripts/install.sh --project-dir /caminho/do/projeto` migra tudo para `.devos/` sem perder modelos/comandos já configurados.
-- **Herdr TUI (`herdr`) vs Herdr GUI (`hc` / `herdr-app`):** o `devos` detecta automaticamente se você está dentro do **Herdr TUI** (`HERDR_ENV=1`) ou usando `hc`/`herdr-app` (pode forçar com `DEVOS_RUNTIME=herdr|hc` ou `--runtime`). Confira com `devos runtime`.
+- **Projetos já existentes no tracker:** ao rodar `devos init -p "<PROJETO>"`, o instalador verifica automaticamente como o projeto já está configurado no tracker e **adota o fluxo existente como está** em `.devos/tracker.yaml` (sem sobrescrever). Se o projeto for novo, usa `defaults/tracker.yaml`.
+- **Aplicando alterações no tracker com segurança:** se você editar `.devos/tracker.yaml` (criar/remover status, mudar cores/grupos, labels, módulos ou estimativas), use `devos tracker diff` para inspecionar o plano e `devos tracker apply` para aplicar — o comando verifica o estado atual no tracker e exige **confirmação explícita** de tudo que será criado, atualizado ou removido (exigindo digitar `aplicar` quando houver remoções).
+- **Documentação formal (`devos docs`):** publique e consulte RFCs, ADRs, retrospectivas e specs via `devos docs publish` / `devos docs ls` / `devos docs read`, respeitando `[docs]` em `.devos/config.toml` (`repo-markdown` em `docs/` por padrão, ou `plane-pages`).
+- **Customizando agentes e skills:** edite `.devos/agents/*.yaml` ou `.devos/skills.yaml` e rode `devos agents reload` (e `devos tracker auth set` / `devos tracker auth check` para atualizar/validar tokens no tracker remoto, ou `devos plane sandbox provision-agents` no sandbox local).
+- **Migração automática (`v0.1.0` → `v0.2.0`):** `./scripts/install.sh` (ou `devos init`) migra projetos registrados automaticamente: `.devos/plane.yaml` → `.devos/tracker.yaml`, seções `[plane]` → `[tracker]` + `[docs]` em `config.toml`, e `plane:` → `tracker:` nos YAMLs de agentes.
+- **Herdr TUI nativo (`herdr`) vs Herdr GUI (`hc` / `herdr-app`):** no **Herdr TUI (`herdr`, primário)**, o driver usa o protocolo nativo de agentes (`herdr agent start --kind <agy|cursor|...>`, `herdr agent prompt --wait`, `herdr agent wait`, `herdr agent get/read` e estados nativos `idle`/`working`/`blocked`/`done`); no **Herdr GUI (`hc`/`herdr-app`)**, opera sob a mesma interface de runtime (`DEVOS_RUNTIME=herdr|hc` ou `--runtime`). Confira com `devos runtime`.
 
 ---
 
@@ -295,8 +310,8 @@ devos run AIF-1 --role security --attach
 
 ```bash
 # Projeto e inicialização/migração
-devos init -p "<PROJETO>" [--base-url <URL>] [--workspace <SLUG>] [--playbook <nome>] [--sync-plane]
-devos doctor [--no-live] [--sandbox] [--json]                 # diagnóstico do ambiente, .devos/ e Plane remoto (ou sandbox Docker)
+devos init -p "<PROJETO>" [--provider plane] [--base-url <URL>] [--workspace <SLUG>] [--docs-provider repo-markdown] [--playbook <nome>] [--sync-tracker]
+devos doctor [--no-live] [--sandbox] [--json]                 # diagnóstico do ambiente, .devos/, tracker e docs
 devos runtime                                                 # mostra runtime detectado (herdr TUI ou hc) e contexto do projeto
 
 # Equipe, skills, playbooks e roteamento (respeitam .devos/ do projeto atual)
@@ -305,30 +320,40 @@ devos run <ID> [--role <agente>] [--fallback] [--force] [--attach] [--no-pane]
 devos fallback <terminal> [--attach]           # encerra terminal sem créditos e reativa no fallback preservando CWD/worktree
 devos check-credits <terminal> [--json]        # detecta erro de créditos/cota no terminal (exit 42 se sem créditos)
 devos wait <term> [--issue <ID>] [--auto-fallback]
-devos ps | ls                                  # lista agentes ativos (Herdr TUI ou hc)
+devos ps | ls [--json]                         # lista agentes ativos (Herdr TUI ou hc)
 devos send <target> "<mensagem>"               # envia mensagem para agente (Herdr TUI ou hc)
 devos read <target> [--lines 60]               # lê saída recente (Herdr TUI ou hc)
 devos kill <target>                            # encerra e limpa agente (Herdr TUI ou hc)
-devos watch                                    # sincroniza panes no Herdr GUI ou lista panes ativos no Herdr TUI
-devos agents ls [--global]                     # lista agentes YAML do projeto (ou globais)
+devos watch [--json]                           # sincroniza/lista panes ativos (Herdr TUI ou hc)
+devos agents ls [--global] [--json]            # lista agentes YAML do projeto (ou globais)
 devos agents reload [--global]                 # recompila templates + sincroniza .agents/skills/
-devos skills ls | sync [--global]              # lista ou sincroniza skills configuradas para o projeto
-devos playbooks ls [--global]                  # lista playbooks ativos (.devos/playbooks/) e catálogo do toolkit
-devos board [PROJETO]                          # lista cards do Plane
+devos skills ls [--global] [--json]            # lista skills configuradas para o projeto
+devos skills sync [--global]                   # sincroniza symlinks em .agents/skills/
+devos playbooks ls [--global] [--json]         # lista playbooks ativos (.devos/playbooks/) e catálogo do toolkit
+devos board [PROJETO] [--state <S>] [--json]   # lista cards do tracker
+
+# Issue Tracker agnóstico (API-first remoto + credenciais por workspace + estrutura por projeto)
+devos tracker auth set [<agente>|--default] [--email <E>] [--token-stdin] [--base-url <U>] [--workspace <W>] [--check]
+devos tracker auth status [--check] [--base-url <U>] [--workspace <W>] [--json]
+devos tracker auth check [--base-url <U>] [--workspace <W>] [--json]
+devos tracker auth remove [<agente>|--default] [--email <E>] [--base-url <U>] [--workspace <W>]
+devos tracker show                             # exibe a estrutura ativa (.devos/tracker.yaml)
+devos tracker pull                             # importa o estado atual do projeto no tracker para .devos/tracker.yaml
+devos tracker diff                             # mostra diff entre .devos/tracker.yaml e o tracker remoto
+devos tracker apply [--dry-run] [--yes]        # aplica alterações de .devos/tracker.yaml com confirmação explícita
+devos tracker issue <ID> [--json]              # consulta um card via TrackerAdapter
+devos tracker board [PROJETO] [--state <S>] [--json]
+
+# Docs / Specs (RFCs, ADRs, Retrospectivas)
+devos docs ls [--kind rfc|adr|retro|spec|doc] [--json]
+devos docs publish --title "<T>" [--kind rfc] [--issue <ID>] [--file <P>|--content "<C>"|--stdin] [--json]
+devos docs read <ref>
 
 # Memória persistente (ai-memory)
 devos memory status | search "<termo>" | setup
 
-# Plane (API-first remoto + credenciais por workspace + estrutura por projeto + sandbox E2E opcional)
-devos plane auth set [<agente>|--default] [--email <E>] [--token-stdin] [--base-url <U>] [--workspace <W>] [--check]
-devos plane auth status [--check] [--base-url <U>] [--workspace <W>] [--json]
-devos plane auth check [--base-url <U>] [--workspace <W>] [--json]
-devos plane auth remove [<agente>|--default] [--email <E>] [--base-url <U>] [--workspace <W>]
-devos plane show                               # exibe a estrutura do Plane ativa (.devos/plane.yaml)
-devos plane pull                               # importa o estado atual do projeto no Plane para .devos/plane.yaml
-devos plane diff                               # mostra diff completo entre .devos/plane.yaml e o Plane (sem alterar)
-devos plane apply [--dry-run] [--yes]          # aplica alterações de .devos/plane.yaml no Plane com confirmação explícita
-devos plane sandbox <up|down|status|logs|provision-agents>     # sandbox Docker local opcional para E2E (aliases: up|down|status|logs|sync-agents)
+# Sandbox Plane local opcional para E2E (Docker em plane/)
+devos plane sandbox <up|down|status|logs|provision-agents>
 
 # Worktrees
 devos-worktree ls .

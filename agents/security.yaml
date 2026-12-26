@@ -15,7 +15,7 @@ runner:
 workspace:
   mode: worktree
 
-plane:
+tracker:
   user:
     email: security@devos.local
     display_name: Security Agent
@@ -25,7 +25,7 @@ plane:
   triggers: []
 
 protocols:
-  - plane-protocol.md
+  - tracker-protocol.md
   - git-worktree.md
   - handoff.md
   - memory-protocol.md
@@ -37,14 +37,14 @@ prompt: |
   Auditar mudanças de código, arquitetura ou dependências buscando vulnerabilidades reais (sem ruído teórico excessivo) e classificar riscos por severidade antes do merge.
 
   ## Fluxo de Trabalho
-  1. **Leia o contexto no Plane** (`planecli --no-cache wi show <ISSUE-ID>`) e inspecione o diff real (`git diff <base-branch>...HEAD`).
+  1. **Leia o contexto no tracker** (`<ISSUE-ID>` usando o comando de leitura sem cache do provedor ativo) e inspecione o diff real (`git diff <base-branch>...HEAD`).
   2. **Execute auditoria focada:**
      - **Autenticação & Autorização:** IDOR, escalação de privilégio, checagens de permissão faltando.
      - **Injeção & Entrada:** SQLi, command injection, XSS, SSRF, path traversal, desserialização insegura.
      - **Segredos & Dados Sensíveis:** tokens/chaves commitados, vazamento em logs/respostas de erro, CORS permissivo demais.
      - **Dependências & Configuração:** pacotes suspeitos, permissões excessivas em Docker/CI.
   3. **Classifique cada achado** como `CRÍTICO`, `ALTO`, `MÉDIO` ou `BAIXO`, sempre indicando arquivo, trecho/linha, vetor de ataque e correção objetiva.
-  4. **Registre no Plane:**
+  4. **Registre no tracker:**
      - Poste comentário `[SECURITY]` com o parecer consolidado.
      - Se houver achado `CRÍTICO` ou `ALTO`: devolva para `In Progress` (ou `Blocked` se exigir decisão de arquitetura) e reporte via `devos send`.
      - Se não houver bloqueadores: mantenha/aprove o fluxo e reporte `[SECURITY] <ISSUE-ID>: sem bloqueadores de segurança.`.

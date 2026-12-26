@@ -21,6 +21,22 @@
 
 ## Onde Estamos (Entregue)
 
+### `v0.2.0` — Runtime Herdr Nativo & Abstração Tracker/Docs (2026-12-26)
+*Veja o detalhamento completo de mudanças em [CHANGELOG.md](CHANGELOG.md).*
+
+- **Runtime Herdr TUI nativo (`scripts/herdr_runtime.py`) + suporte GUI limpo:**
+  - Backend **Herdr TUI (`herdr`, primário)** migrado para o protocolo nativo de agentes (`herdr agent start --kind <agy|cursor|...>`, `herdr agent prompt --wait`, `herdr agent wait`, `herdr agent get/read` e estados nativos `idle`/`working`/`blocked`/`done`), eliminando polling heurístico legado onde há suporte nativo.
+  - Suporte limpo ao **Herdr GUI (`hc` / `herdr-app`)** sob a mesma interface e contratos `--json` (`devos ps --json`, `devos watch --json`).
+- **Portas desacopladas `TrackerAdapter` e `DocsAdapter`:**
+  - `scripts/tracker_adapter.py`: interface `TrackerAdapter` (cards, estados resolvidos por categoria/grupo como `completed`/`done`, labels, comentários, ciclos e resolução de credenciais) com **`PlaneTrackerAdapter`** como primeiro provedor 100% funcional.
+  - `scripts/docs_adapter.py`: interface `DocsAdapter` para documentação formal (`rfc`, `adr`, `retro`, `spec`, `doc`) com **`RepoMarkdownDocsAdapter`** e **`PlanePagesDocsAdapter`**, separando `Docs` de `Tracker` e `ai-memory` (`Memory`).
+  - Novos comandos canônicos `devos tracker <show|pull|diff|apply|auth|issue|board>` e `devos docs <ls|publish|read>`, além de `devos run` e `devos board` 100% desacoplados de chamadas diretas a `planecli` em `scripts/devos`.
+- **Migração automática e política zero legado:**
+  - `./scripts/install.sh` (`upgrade-registered`) e `devos init` migram projetos registrados de `v0.1.0` → `v0.2.0` (`.devos/plane.yaml` → `.devos/tracker.yaml`, `[plane]` → `[tracker]` + `[docs]`, `plane:` → `tracker:` nos agentes YAML).
+  - Remoção dos aliases e caminhos legados: `devos plane` enxuto apenas para `devos plane sandbox <up|down|status|logs|provision-agents>`, `scripts/run-agent.sh` usando `--tracker-email` e `tracker-env`, e `scripts/plane-provision-agents.sh` gravando apenas em `secrets/plane-tokens/instances/<instance_key>/by-email/`.
+
+---
+
 ### `v0.1.0` — Plane 100% Remoto (API-first) & Multi-Workspace (2026-12-26)
 *Veja o detalhamento completo de mudanças em [CHANGELOG.md](CHANGELOG.md).*
 
@@ -66,21 +82,7 @@
 
 ## Para Onde Vamos
 
-### Fase 2 — Runtime Herdr Nativo & Abstração Tracker/Docs (`v0.2.0` · Prioridade Imediata)
-*Objetivo: estabelecer a fundação limpa — protocolo nativo de agentes no Herdr e portas desacopladas de Tracker/Docs — antes de construir os gates de processo sobre ela, eliminando código legado via migração automática.*
-
-- [ ] **Modernização do `scripts/herdr_runtime.py` (TUI nativo + GUI limpo):**
-  - Migrar o backend **Herdr TUI (`herdr`, primário)** para o protocolo nativo de agentes (`herdr agent start --kind <agy|cursor|...>`, `herdr agent prompt --wait`, `herdr agent wait`, `herdr agent get/read` e estados nativos `idle`/`working`/`blocked`/`done`), removendo polling heurístico legado onde houver suporte nativo.
-  - Manter suporte limpo ao **Herdr GUI (`hc` / `herdr-app`)** sob a mesma interface de runtime (incluindo nomeação confiável de abas via documento `herdr-app` no `hc connect` quando aplicável), sem arrastar shims legados.
-- [ ] **Extração das portas `TrackerAdapter` e `DocsAdapter`:**
-  - Desacoplar toda lógica central (`devos_lib.py`, `devos`, `herdr_runtime.py`, protocolos) de chamadas diretas a `planecli`, introduzindo uma interface fina `TrackerAdapter` (cards, estados resolvidos por categoria/grupo como `completed`/`done` em vez de nome fixo, labels, comentários, transições, ciclos) com **`plane` como primeiro adaptador 100% funcional**.
-  - Definir o contrato `DocsAdapter` para documentação formal (RFCs, ADRs, retrospectivas), separando-o claramente de `Tracker` e de `ai-memory` (`Memory`).
-- [ ] **Migração automática e remoção de legado:**
-  - Atualizar `install.sh` / rotinas de migração para atualizar automaticamente projetos registrados para os novos contratos (ex.: `.devos/plane.yaml` → `.devos/tracker.yaml`, remoção de aliases/shims antigos e limpeza de `.devos.toml` legado).
-
----
-
-### Fase 3 — Gates Determinísticos, Qualidade de Processo & Revisão Multi-Eixo (`v0.3.0` · Próximo Ciclo)
+### Fase 3 — Gates Determinísticos, Qualidade de Processo & Revisão Multi-Eixo (`v0.3.0` · Prioridade Imediata)
 *Objetivo: transformar em código — já 100% agnósticos de tracker — as lições recorrentes de sprints reais e padrões validados de revisão e fechamento.*
 
 - [ ] **Gates de entrada configuráveis & padrão de plano defensivo:**

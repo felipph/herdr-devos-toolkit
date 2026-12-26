@@ -3,11 +3,11 @@ set -euo pipefail
 
 # UTILITÁRIO EXCLUSIVO DO SANDBOX / E2E LOCAL (`plane/` via Docker).
 # Para instâncias remotas do Plane (Cloud ou self-hosted), use:
-#   devos plane auth set / devos plane auth check
+#   devos tracker auth set / devos tracker auth check
 #
 # Provisiona de forma idempotente 1 usuário + APIToken no container local do Plane
 # para cada agente do projeto atual (.devos/agents/*.yaml) ou padrão global (--global).
-# Reaproveita usuários pelo email definido no YAML e aplica features de .devos/plane.yaml.
+# Reaproveita usuários pelo email definido no YAML e aplica features de .devos/tracker.yaml.
 
 SOURCE="${BASH_SOURCE[0]}"
 while [[ -L "$SOURCE" ]]; do
@@ -34,12 +34,12 @@ while [[ $# -gt 0 ]]; do
     --all-projects) ALL_PROJECTS=1; shift ;;
     -h|--help)
       cat <<EOF
-Uso: devos plane sandbox provision-agents [opções]   (alias legado: devos plane sync-agents)
+Uso: devos plane sandbox provision-agents [opções]
 
 ATENÇÃO: Utilitário exclusivo do sandbox/E2E local (plane/ via Docker).
 Para instâncias remotas do Plane (Cloud ou self-hosted), use:
-  devos plane auth set <agente>   (ou --default)
-  devos plane auth check
+  devos tracker auth set <agente>   (ou --default)
+  devos tracker auth check
 
 Provisiona usuários + tokens dos agentes no container Docker local do Plane (reaproveitando por email).
 Dentro de um projeto com .devos/, usa os agentes de .devos/agents/ e vincula ao projeto do repo.
@@ -67,17 +67,17 @@ if [[ -z "${WORKSPACE_SLUG}" && -f "${HOME}/.plane_api" ]]; then
   WORKSPACE_SLUG="$(grep -E '^workspace=' "${HOME}/.plane_api" | head -n1 | cut -d= -f2- | tr -d ' \r\n')"
 fi
 
-mkdir -p "${TOKENS_DIR}/by-email"
-chmod 700 "${DEVOS_HOME}/secrets" "${TOKENS_DIR}" "${TOKENS_DIR}/by-email"
+mkdir -p "${TOKENS_DIR}/instances"
+chmod 700 "${DEVOS_HOME}/secrets" "${TOKENS_DIR}" "${TOKENS_DIR}/instances"
 
 LIB_ARGS=(python3 "${DEVOS_HOME}/scripts/devos_lib.py" --devos-home "${DEVOS_HOME}" --repo "${REPO_DIR}")
 [[ "${GLOBAL_MODE}" -eq 1 ]] && LIB_ARGS+=(--global)
 
 if [[ -z "${TARGET_PROJECT}" && "${GLOBAL_MODE}" -eq 0 && "${ALL_PROJECTS}" -eq 0 ]]; then
-  TARGET_PROJECT="$("${LIB_ARGS[@]}" context --key plane_project 2>/dev/null || true)"
+  TARGET_PROJECT="$("${LIB_ARGS[@]}" context --key tracker_project 2>/dev/null || true)"
 fi
 
-PLANE_YAML_PATH="$("${LIB_ARGS[@]}" context --key plane_yaml_path 2>/dev/null || echo "${DEVOS_HOME}/defaults/plane.yaml")"
+PLANE_YAML_PATH="$("${LIB_ARGS[@]}" context --key tracker_yaml_path 2>/dev/null || echo "${DEVOS_HOME}/defaults/tracker.yaml")"
 AGENTS_DIR_RESOLVED="$("${LIB_ARGS[@]}" context --key agents_dir 2>/dev/null || echo "${DEVOS_HOME}/agents")"
 AGENTS_JSON="$("${LIB_ARGS[@]}" agents-json)"
 
@@ -257,13 +257,10 @@ LOCAL_BASE_URL="${PLANE_BASE_URL:-http://localhost:8080}"
 
 RESULT_JSON="${RESULT_JSON}" python3 - "${DEVOS_HOME}" "${TOKENS_DIR}" "${LOCAL_BASE_URL}" <<'PY'
 import json, os, re, stat, sys
-from urllib.parse import urlparse
 
 devos_home = sys.argv[1]
 tokens_dir = sys.argv[2]
 local_base_url = sys.argv[3]
-by_email_dir = os.path.join(tokens_dir, "by-email")
-os.makedirs(by_email_dir, exist_ok=True)
 raw = os.environ["RESULT_JSON"]
 start = raw.find("__DEVOS_JSON_START__")
 end = raw.find("__DEVOS_JSON_END__")
@@ -273,22 +270,10 @@ if start == -1 or end == -1:
 
 data = json.loads(raw[start + len("__DEVOS_JSON_START__"):end].strip())
 
-def _compute_instance_key(base_url: str, ws: str) -> str:
-    sys.path.insert(0, os.path.join(devos_home, "scripts"))
-    try:
-        import devos_lib
-        fn = getattr(devos_lib, "compute_plane_instance_key", None)
-        if callable(fn):
-            return str(fn(base_url, ws))
-    except Exception:
-        pass
-    parsed = urlparse(base_url or "http://localhost:8080")
-    host = (parsed.netloc or parsed.path or "localhost:8080").strip().lower()
-    host_part = re.sub(r"[^a-z0-9._-]+", "-", host).strip("-") or "default"
-    ws_part = re.sub(r"[^a-z0-9._-]+", "-", (ws or "default").strip().lower()).strip("-") or "default"
-    return f"{host_part}__{ws_part}"
+sys.path.insert(0, os.path.join(devos_home, "scripts"))
+import tracker_adapter  # noqa: E402
 
-instance_key = _compute_instance_key(local_base_url, data["workspace"])
+instance_key = tracker_adapter.compute_instance_key(local_base_url, data["workspace"])
 inst_by_email_dir = os.path.join(tokens_dir, "instances", instance_key, "by-email")
 os.makedirs(inst_by_email_dir, exist_ok=True)
 os.chmod(os.path.join(tokens_dir, "instances"), stat.S_IRWXU)
@@ -301,23 +286,15 @@ print(f"{'AGENTE':<14} {'STATUS':<8} {'ROLE':<7} {'DISPLAY NAME':<20} {'EMAIL'}"
 print("-" * 78)
 
 for a in data["agents"]:
-    email_key = re.sub(r"[^a-z0-9._-]+", "_", a["email"].strip().lower()).strip("_") or a["name"]
-    for target_dir in (by_email_dir, inst_by_email_dir):
-        email_tok_path = os.path.join(target_dir, f"{email_key}.token")
-        with open(email_tok_path, "w", encoding="utf-8") as f:
-            f.write(a["token"] + "\n")
-        os.chmod(email_tok_path, stat.S_IRUSR | stat.S_IWUSR)
-
-    # Mantém compatibilidade com <agent>.token quando o email segue o padrão do agente ou não existe ainda
-    legacy_tok_path = os.path.join(tokens_dir, f"{a['name']}.token")
-    if a["email"].lower() == f"{a['name']}@devos.local" or not os.path.exists(legacy_tok_path):
-        with open(legacy_tok_path, "w", encoding="utf-8") as f:
-            f.write(a["token"] + "\n")
-        os.chmod(legacy_tok_path, stat.S_IRUSR | stat.S_IWUSR)
+    email_key = tracker_adapter.sanitize_email_key(a["email"])
+    email_tok_path = os.path.join(inst_by_email_dir, f"{email_key}.token")
+    with open(email_tok_path, "w", encoding="utf-8") as f:
+        f.write(a["token"] + "\n")
+    os.chmod(email_tok_path, stat.S_IRUSR | stat.S_IWUSR)
 
     role_str = "Admin" if a["role"] >= 20 else "Member"
     print(f"{a['name']:<14} {a['status']:<8} {role_str:<7} {a['display_name']:<20} {a['email']}")
 
 print("")
-print(f"Tokens salvos com permissão 600 em: {tokens_dir} e {inst_by_email_dir}")
+print(f"Tokens salvos com permissão 600 em: {inst_by_email_dir}")
 PY

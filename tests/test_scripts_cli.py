@@ -55,6 +55,7 @@ class ScriptsCliTestCase(unittest.TestCase):
             "HOME": str(self.fake_home),
             "XDG_STATE_HOME": str(self.tmp / "state"),
             "XDG_CONFIG_HOME": str(self.tmp / "config"),
+            "XDG_DATA_HOME": str(self.tmp / "data"),
             "PATH": f"{self.fake_bin}:{os.environ.get('PATH', '')}",
         }
         self.base_env.pop("DEVOS_MODEL", None)
@@ -67,7 +68,7 @@ class ScriptsCliTestCase(unittest.TestCase):
         _init_git_repo(proj)
         (proj / ".devos").mkdir()
         (proj / ".devos" / "config.toml").write_text(
-            '[plane]\nproject = "CLI"\n\n'
+            '[tracker]\nprovider = "plane"\nproject = "CLI"\n\n'
             '[models]\ndev = "proj-primary-model"\n\n'
             '[fallback_models]\ndev = "proj-fallback-model"\n',
             encoding="utf-8",
@@ -75,7 +76,7 @@ class ScriptsCliTestCase(unittest.TestCase):
 
         # 1. On main, ws-mode=worktree MUST exit 12
         r_block = subprocess.run(
-            [str(RUN_AGENT), "dev", "--ws-mode", "worktree", "--", "echo", "should-not-run"],
+            [str(RUN_AGENT), "dev", "--ws-mode", "worktree", "--tracker-email", "dev@devos.local", "--", "echo", "should-not-run"],
             cwd=proj,
             env=self.base_env,
             capture_output=True,
@@ -92,6 +93,8 @@ class ScriptsCliTestCase(unittest.TestCase):
                 "dev",
                 "--ws-mode",
                 "worktree",
+                "--tracker-email",
+                "dev@devos.local",
                 "--default-model",
                 "yaml-default",
                 "--",
@@ -113,6 +116,8 @@ class ScriptsCliTestCase(unittest.TestCase):
                 "dev-fallback",
                 "--ws-mode",
                 "worktree",
+                "--tracker-email",
+                "dev@devos.local",
                 "--default-model",
                 "yaml-fb",
                 "--",
@@ -154,7 +159,7 @@ class ScriptsCliTestCase(unittest.TestCase):
         _init_git_repo(proj)
 
         r_init = subprocess.run(
-            [str(DEVOS), "init", "-p", "WTCLI", "--repo", str(proj), "--use-default-plane"],
+            [str(DEVOS), "init", "-p", "WTCLI", "--repo", str(proj), "--use-default-tracker"],
             cwd=proj,
             env=self.base_env,
             capture_output=True,
@@ -197,7 +202,7 @@ class ScriptsCliTestCase(unittest.TestCase):
         )
 
         r_init = subprocess.run(
-            [str(DEVOS), "init", "-p", "GATE", "--repo", str(proj), "--use-default-plane"],
+            [str(DEVOS), "init", "-p", "GATE", "--repo", str(proj), "--use-default-tracker"],
             cwd=proj,
             env=self.base_env,
             capture_output=True,
@@ -255,7 +260,7 @@ class ScriptsCliTestCase(unittest.TestCase):
                 str(proj),
                 "--playbook",
                 "angular",
-                "--use-default-plane",
+                "--use-default-tracker",
             ],
             cwd=proj,
             env=self.base_env,
@@ -285,16 +290,19 @@ class ScriptsCliTestCase(unittest.TestCase):
         self.assertEqual(r_pb.returncode, 0, r_pb.stderr)
         self.assertIn("angular", r_pb.stdout)
 
-    def test_devos_init_base_url_workspace_and_run_agent_propagates_plane_env(self) -> None:
+    def test_devos_init_base_url_workspace_and_run_agent_propagates_tracker_env(self) -> None:
         proj = self.tmp / "remote-cli-app"
         _init_git_repo(proj)
 
         ws = f"ws-remote-{os.getpid()}"
         instance_key = f"api.plane.so__{ws}"
         instance_dir = REPO_ROOT / "secrets" / "plane-tokens" / "instances" / instance_key
+        env_log = self.tmp / "planecli-env.log"
 
         clean_env = dict(self.base_env)
         for k in (
+            "DEVOS_TRACKER_BASE_URL",
+            "DEVOS_TRACKER_WORKSPACE",
             "DEVOS_PLANE_BASE_URL",
             "DEVOS_PLANE_WORKSPACE",
             "PLANE_BASE_URL",
@@ -302,12 +310,15 @@ class ScriptsCliTestCase(unittest.TestCase):
             "PLANE_API_KEY",
         ):
             clean_env.pop(k, None)
+        clean_env["FAKE_PLANECLI_ENV_LOG"] = str(env_log)
 
         _make_executable(
             self.fake_bin / "planecli",
             "#!/usr/bin/env bash\n"
-            'printf "PLANE_BASE_URL=%s\\nPLANE_WORKSPACE=%s\\nPLANE_API_KEY=%s\\n" '
-            '"${PLANE_BASE_URL:-}" "${PLANE_WORKSPACE:-}" "${PLANE_API_KEY:-}"\n'
+            'printf "%s|%s|%s\\n" "${PLANE_BASE_URL:-}" "${PLANE_WORKSPACE:-}" "${PLANE_API_KEY:-}" >> "${FAKE_PLANECLI_ENV_LOG}"\n'
+            'if [[ "$*" == *"whoami"* ]]; then echo "dev@devos.local"; exit "${FAKE_PLANECLI_RC:-0}"; fi\n'
+            'if [[ "$*" == *"wi ls"* ]]; then echo "[]"; exit "${FAKE_PLANECLI_RC:-0}"; fi\n'
+            'echo "{}"\n'
             'exit "${FAKE_PLANECLI_RC:-0}"\n',
         )
 
@@ -324,7 +335,7 @@ class ScriptsCliTestCase(unittest.TestCase):
                     ws,
                     "--repo",
                     str(proj),
-                    "--use-default-plane",
+                    "--use-default-tracker",
                 ],
                 cwd=proj,
                 env=clean_env,
@@ -335,13 +346,14 @@ class ScriptsCliTestCase(unittest.TestCase):
 
             with (proj / ".devos" / "config.toml").open("rb") as f:
                 cfg = tomllib.load(f)
-            self.assertEqual(cfg["plane"]["base_url"], "https://api.plane.so")
-            self.assertEqual(cfg["plane"]["workspace"], ws)
+            self.assertEqual(cfg["tracker"]["provider"], "plane")
+            self.assertEqual(cfg["tracker"]["base_url"], "https://api.plane.so")
+            self.assertEqual(cfg["tracker"]["workspace"], ws)
 
             r_set = subprocess.run(
                 [
                     str(DEVOS),
-                    "plane",
+                    "tracker",
                     "auth",
                     "set",
                     "--default",
@@ -358,7 +370,7 @@ class ScriptsCliTestCase(unittest.TestCase):
             self.assertEqual(r_set.returncode, 0, r_set.stderr)
 
             r_status = subprocess.run(
-                [str(DEVOS), "plane", "auth", "status", "--repo", str(proj), "--json"],
+                [str(DEVOS), "tracker", "auth", "status", "--repo", str(proj), "--json"],
                 cwd=proj,
                 env=clean_env,
                 capture_output=True,
@@ -375,6 +387,8 @@ class ScriptsCliTestCase(unittest.TestCase):
                     "dev",
                     "--ws-mode",
                     "repo",
+                    "--tracker-email",
+                    "dev@devos.local",
                     "--",
                     "bash",
                     "-c",
@@ -392,6 +406,7 @@ class ScriptsCliTestCase(unittest.TestCase):
                 f"https://api.plane.so|{ws}|tok-remote-123",
             )
 
+            env_log.unlink(missing_ok=True)
             r_board = subprocess.run(
                 [str(DEVOS), "board", "--repo", str(proj)],
                 cwd=proj,
@@ -400,12 +415,13 @@ class ScriptsCliTestCase(unittest.TestCase):
                 text=True,
             )
             self.assertEqual(r_board.returncode, 0, r_board.stderr)
-            self.assertIn("PLANE_BASE_URL=https://api.plane.so", r_board.stdout)
-            self.assertIn(f"PLANE_WORKSPACE={ws}", r_board.stdout)
-            self.assertIn("PLANE_API_KEY=tok-remote-123", r_board.stdout)
+            self.assertEqual(
+                env_log.read_text(encoding="utf-8").strip().splitlines()[-1],
+                f"https://api.plane.so|{ws}|tok-remote-123",
+            )
 
             r_check_ok = subprocess.run(
-                [str(DEVOS), "plane", "auth", "check", "--repo", str(proj)],
+                [str(DEVOS), "tracker", "auth", "check", "--repo", str(proj)],
                 cwd=proj,
                 env=clean_env,
                 capture_output=True,
@@ -414,7 +430,7 @@ class ScriptsCliTestCase(unittest.TestCase):
             self.assertEqual(r_check_ok.returncode, 0, r_check_ok.stderr)
 
             r_check_fail = subprocess.run(
-                [str(DEVOS), "plane", "auth", "check", "--repo", str(proj)],
+                [str(DEVOS), "tracker", "auth", "check", "--repo", str(proj)],
                 cwd=proj,
                 env={**clean_env, "FAKE_PLANECLI_RC": "1"},
                 capture_output=True,
@@ -424,7 +440,7 @@ class ScriptsCliTestCase(unittest.TestCase):
         finally:
             if (proj / ".devos").is_dir():
                 subprocess.run(
-                    [str(DEVOS), "plane", "auth", "remove", "--default", "--repo", str(proj)],
+                    [str(DEVOS), "tracker", "auth", "remove", "--default", "--repo", str(proj)],
                     cwd=proj,
                     env=clean_env,
                     capture_output=True,
@@ -441,12 +457,194 @@ class ScriptsCliTestCase(unittest.TestCase):
                 except OSError:
                     pass
 
+    def test_devos_tracker_issue_and_board_json_cli(self) -> None:
+        proj = self.tmp / "tracker-json-app"
+        _init_git_repo(proj)
+
+        r_init = subprocess.run(
+            [str(DEVOS), "init", "-p", "TRK", "--repo", str(proj), "--use-default-tracker"],
+            cwd=proj,
+            env=self.base_env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r_init.returncode, 0, r_init.stderr)
+
+        _make_executable(
+            self.fake_bin / "planecli",
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "args = sys.argv[1:]\n"
+            "if 'wi' in args and 'show' in args:\n"
+            "    print(json.dumps({'id': 'uuid-1', 'name': 'Fix CLI tests', 'state_detail': {'name': 'In Progress', 'group': 'started'}, 'label_details': [{'name': 'chore'}], 'project': 'TRK'}))\n"
+            "elif 'wi' in args and 'ls' in args:\n"
+            "    print(json.dumps([{'identifier': 'TRK-1', 'name': 'Card One', 'state_detail': {'name': 'In Progress', 'group': 'started'}, 'label_details': [{'name': 'feature'}]}]))\n"
+            "else:\n"
+            "    print('{}')\n",
+        )
+
+        r_issue = subprocess.run(
+            [str(DEVOS), "tracker", "issue", "TRK-1", "--repo", str(proj), "--json"],
+            cwd=proj,
+            env=self.base_env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r_issue.returncode, 0, r_issue.stderr)
+        issue_data = json.loads(r_issue.stdout)
+        self.assertEqual(issue_data["id"], "TRK-1")
+        self.assertEqual(issue_data["title"], "Fix CLI tests")
+        self.assertEqual(issue_data["state"], "In Progress")
+        self.assertEqual(issue_data["labels"], ["chore"])
+
+        r_board = subprocess.run(
+            [str(DEVOS), "tracker", "board", "--repo", str(proj), "--json"],
+            cwd=proj,
+            env=self.base_env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r_board.returncode, 0, r_board.stderr)
+        board_data = json.loads(r_board.stdout)
+        self.assertEqual(len(board_data), 1)
+        self.assertEqual(board_data[0]["id"], "TRK-1")
+        self.assertEqual(board_data[0]["title"], "Card One")
+
+    def test_devos_docs_publish_ls_and_read_cli(self) -> None:
+        proj = self.tmp / "docs-cli-app"
+        _init_git_repo(proj)
+
+        r_init = subprocess.run(
+            [str(DEVOS), "init", "-p", "DOCS", "--repo", str(proj), "--use-default-tracker"],
+            cwd=proj,
+            env=self.base_env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r_init.returncode, 0, r_init.stderr)
+
+        r_pub = subprocess.run(
+            [
+                str(DEVOS),
+                "docs",
+                "publish",
+                "--repo",
+                str(proj),
+                "--title",
+                "Phase 2 Spec",
+                "--kind",
+                "rfc",
+                "--issue",
+                "DOCS-5",
+                "--content",
+                "# Phase 2 Spec\n\nDetails.",
+                "--json",
+            ],
+            cwd=proj,
+            env=self.base_env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r_pub.returncode, 0, r_pub.stderr)
+        pub_data = json.loads(r_pub.stdout)
+        self.assertEqual(pub_data["provider"], "repo-markdown")
+        self.assertEqual(pub_data["kind"], "rfc")
+        self.assertEqual(pub_data["issue_id"], "DOCS-5")
+        self.assertTrue((proj / pub_data["path_or_url"]).is_file())
+
+        r_ls = subprocess.run(
+            [str(DEVOS), "docs", "ls", "--repo", str(proj), "--kind", "rfc", "--json"],
+            cwd=proj,
+            env=self.base_env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r_ls.returncode, 0, r_ls.stderr)
+        ls_data = json.loads(r_ls.stdout)
+        self.assertEqual(len(ls_data), 1)
+        self.assertEqual(ls_data[0]["id"], pub_data["id"])
+
+        r_read = subprocess.run(
+            [str(DEVOS), "docs", "read", pub_data["id"], "--repo", str(proj)],
+            cwd=proj,
+            env=self.base_env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r_read.returncode, 0, r_read.stderr)
+        self.assertIn("# Phase 2 Spec", r_read.stdout)
+
+    def test_devos_plane_legacy_subcommands_fail_zero_legacy(self) -> None:
+        for legacy_cmd in ("status", "show"):
+            r = subprocess.run(
+                [str(DEVOS), "plane", legacy_cmd],
+                cwd=self.tmp,
+                env=self.base_env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(r.returncode, 0, f"'devos plane {legacy_cmd}' should fail in v0.2.0")
+            self.assertIn("zero legado", r.stderr)
+
+    def test_devos_ps_json_with_fake_herdr(self) -> None:
+        state_devos = self.tmp / "state" / "devos"
+        state_devos.mkdir(parents=True)
+        (state_devos / "herdr-sessions.json").write_text(
+            json.dumps(
+                {
+                    "dev-hrd-3": {
+                        "name": "dev-hrd-3",
+                        "pane_id": "p-3",
+                        "tab_id": "t-1",
+                        "role": "dev",
+                        "issue": "HRD-3",
+                        "fallback": False,
+                        "native_agent": True,
+                        "agent_kind": "agy",
+                        "cwd": str(self.tmp),
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        _make_executable(
+            self.fake_bin / "herdr",
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "args = sys.argv[1:]\n"
+            "if args[:2] == ['pane', 'list']:\n"
+            "    print(json.dumps({'result': {'panes': [{'pane_id': 'p-3', 'tab_id': 't-1', 'agent_status': 'working'}]}}))\n"
+            "elif args[:2] == ['agent', 'list']:\n"
+            "    print(json.dumps({'result': {'agents': [{'pane_id': 'p-3', 'name': 'dev-hrd-3', 'agent_status': 'working'}]}}))\n"
+            "else:\n"
+            "    print('{}')\n",
+        )
+        env_herdr = {
+            **self.base_env,
+            "HERDR_ENV": "1",
+            "DEVOS_RUNTIME": "",
+            "DEVOS_HERDR_SESSION": "",
+        }
+        r_ps = subprocess.run(
+            [str(DEVOS), "ps", "--json"],
+            cwd=self.tmp,
+            env=env_herdr,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r_ps.returncode, 0, r_ps.stderr)
+        ps_data = json.loads(r_ps.stdout)
+        self.assertEqual(ps_data["runtime"], "herdr")
+        self.assertEqual(ps_data["managed_count"], 1)
+        self.assertEqual(ps_data["agents"][0]["name"], "dev-hrd-3")
+        self.assertEqual(ps_data["agents"][0]["agent_kind"], "agy")
+
     def test_devos_doctor_cli_no_docker_by_default_and_sandbox_flag(self) -> None:
         proj = self.tmp / "doctor-sandbox-app"
         _init_git_repo(proj)
 
         r_init = subprocess.run(
-            [str(DEVOS), "init", "-p", "DOCSB", "--repo", str(proj), "--use-default-plane"],
+            [str(DEVOS), "init", "-p", "DOCSB", "--repo", str(proj), "--use-default-tracker"],
             cwd=proj,
             env=self.base_env,
             capture_output=True,
