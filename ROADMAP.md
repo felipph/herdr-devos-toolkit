@@ -71,33 +71,39 @@
 
 - [ ] **Modernização do `scripts/herdr_runtime.py` (TUI nativo + GUI limpo):**
   - Migrar o backend **Herdr TUI (`herdr`, primário)** para o protocolo nativo de agentes (`herdr agent start --kind <agy|cursor|...>`, `herdr agent prompt --wait`, `herdr agent wait`, `herdr agent get/read` e estados nativos `idle`/`working`/`blocked`/`done`), removendo polling heurístico legado onde houver suporte nativo.
-  - Manter suporte limpo ao **Herdr GUI (`hc` / `herdr-app`)** sob a mesma interface de runtime, sem arrastar shims legados.
+  - Manter suporte limpo ao **Herdr GUI (`hc` / `herdr-app`)** sob a mesma interface de runtime (incluindo nomeação confiável de abas via documento `herdr-app` no `hc connect` quando aplicável), sem arrastar shims legados.
 - [ ] **Extração das portas `TrackerAdapter` e `DocsAdapter`:**
-  - Desacoplar toda lógica central (`devos_lib.py`, `devos`, `herdr_runtime.py`, protocolos) de chamadas diretas a `planecli`, introduzindo uma interface fina `TrackerAdapter` (cards, estados, labels, comentários, transições, ciclos) com **`plane` como primeiro adaptador 100% funcional**.
+  - Desacoplar toda lógica central (`devos_lib.py`, `devos`, `herdr_runtime.py`, protocolos) de chamadas diretas a `planecli`, introduzindo uma interface fina `TrackerAdapter` (cards, estados resolvidos por categoria/grupo como `completed`/`done` em vez de nome fixo, labels, comentários, transições, ciclos) com **`plane` como primeiro adaptador 100% funcional**.
   - Definir o contrato `DocsAdapter` para documentação formal (RFCs, ADRs, retrospectivas), separando-o claramente de `Tracker` e de `ai-memory` (`Memory`).
 - [ ] **Migração automática e remoção de legado:**
-  - Atualizar `install.sh` / rotinas de migração para atualizar automaticamente projetos registrados para os novos contratos (ex.: `.devos/plane.yaml` → `.devos/tracker.yaml`, remoção de aliases/shins antigos e limpeza de `.devos.toml` legado).
+  - Atualizar `install.sh` / rotinas de migração para atualizar automaticamente projetos registrados para os novos contratos (ex.: `.devos/plane.yaml` → `.devos/tracker.yaml`, remoção de aliases/shims antigos e limpeza de `.devos.toml` legado).
 
 ---
 
-### Fase 3 — Gates Determinísticos & Qualidade de Processo (`v0.3.0` · Próximo Ciclo)
-*Objetivo: transformar em código — já 100% agnósticos de tracker — as lições recorrentes observadas em campo nas sprints reais.*
+### Fase 3 — Gates Determinísticos, Qualidade de Processo & Revisão Multi-Eixo (`v0.3.0` · Próximo Ciclo)
+*Objetivo: transformar em código — já 100% agnósticos de tracker — as lições recorrentes de sprints reais e padrões validados de revisão e fechamento.*
 
-- [ ] **Gates de entrada configuráveis no fluxo do tracker:**
-  - Permitir regras por estado/label na definição declarativa do fluxo — ex.: bloquear entrada em `In Progress` se um card com impacto de contrato/API não tiver Story pai (`parent`) ou RFC `[ARCHITECT]` vinculado.
+- [ ] **Gates de entrada configuráveis & padrão de plano defensivo:**
+  - Regras por estado/label no fluxo do tracker — ex.: bloquear entrada em `In Progress` sem Story pai (`parent`) ou RFC `[ARCHITECT]` vinculado.
+  - **"Break the plan":** antes da aprovação humana de RFCs/planos que escrevem em sistemas externos ou envolvem decisão difícil de reverter, um subagente novo (contexto zerado) tenta quebrar o plano procurando como ele causaria dano.
+  - **Seção `## Human tasks` & pendências estruturadas (`needs_user`):** separar tarefas exclusivamente humanas dos critérios automatizados e padronizar escalonamentos com *caso concreto + comportamento atual (SHA) + recomendação* (deduplicados por critério/achado).
 - [ ] **Comando `devos verify` (gate padronizado antes de `QA / Review`):**
   - Executar os comandos configurados em `.devos/config.toml` (`commands.lint`, `commands.test`, `commands.build`), validar `git status` limpo (incluindo arquivos untracked que travam rebase) e checar se a worktree está atualizada em relação à `base_branch`, gerando resumo pronto (e `--json`) para o handoff.
+- [ ] **Revisão multi-eixo com snapshot imutável e verificadores (`devos review` / evolução do `qa`):**
+  - **Snapshot único imutável:** fixar `merge_base`/`head_sha`, salvar `diff.patch`, `issue.md` (com issues relacionadas), `plan.md`, estado da CI e `CODING_STANDARDS.md`, e montar 1 worktree detached só-leitura no `head_sha` compartilhado pelos revisores (sem re-rodar checks já aprovados na CI).
+  - **Corte empírico por tamanho do diff:** `< 200` linhas de produção (excluindo testes/docs/lockfiles) → 2 eixos focados (*Bugs/Segurança/Regressões* + *Standards/Spec*); `>= 200` linhas (ou `--full`) → painel completo.
+  - **Revisores vs. Verificadores:** segundo passo julga cada achado contra o código real (`procedente | improcedente | nao_verificavel`, categorias `falso_positivo | premissa_incorreta | overengineering | fora_do_escopo`) e isola defeitos antigos em **"Pré-existentes"** (fora da lista bloqueante).
 - [ ] **Regra de evidência mínima para `Done` + publicação via `DocsAdapter`:**
   - Verificação assistida garantindo que nenhum card de entrega seja encerrado sem comentário `[QA]` com evidências de checks; publicação padronizada de RFCs e retrospectivas pelo `DocsAdapter` configurado do projeto.
 - [ ] **Assistente do Gate Humano #3 (`devos merge <ISSUE-ID>`):**
-  - Mostra diff resumido + evidências do QA, pede confirmação explícita do humano, realiza merge (ou cria PR), limpa worktree + branch e move o card para `Done` no tracker ativo.
+  - Mostra diff resumido + evidências do QA + pendências humanas, pede confirmação explícita, realiza merge/PR e executa limpeza defensiva a partir da worktree principal: só remove branch com prova de merge (cobrindo merge/rebase via `merge-base --is-ancestor` e **squash merge** via `headRefOid`, protegendo commits locais pós-merge e branches protegidas), limpa worktree e move o card para a categoria `completed`/`done` no `TrackerAdapter`.
 - [ ] **Isolamento de ambiente em worktrees paralelas:**
   - Convenção/variáveis automáticas por worktree (ex.: `DEVOS_PORT_OFFSET` / `PLAYWRIGHT_PORT`) para evitar colisão de portas quando 2 agentes rodam testes E2E ou dev servers simultaneamente.
 
 ---
 
-### Fase 4 — Novos Conectores, Composição Livre & Upgrade (`v0.4.0` · Médio Prazo)
-*Objetivo: provar a portabilidade da abstração em múltiplos trackers/wikis e dar total liberdade para compor times e manter `.devos/` atualizado.*
+### Fase 4 — Novos Conectores, Composição Livre, Skills & Upgrade (`v0.4.0` · Médio Prazo)
+*Objetivo: provar a portabilidade da abstração em múltiplos trackers/wikis e dar total liberdade para compor times, padronizar skills (projeto vs. global) e manter `.devos/` atualizado.*
 
 - [ ] **Conector `GitHub Issues` (`Tracker`) + `Repo Markdown` (`Docs`):**
   - Primeiro conector adicional validando a abstração em produção (inclusive utilizável neste próprio repositório).
@@ -106,18 +112,23 @@
 - [ ] **Composição livre de atores e catálogo ampliado:**
   - Permitir compor a equipe livremente por projeto (`devos init --agents po,dev,qa`, `devos agents add/remove <ator>` a partir do catálogo), oferecendo *starters* (ex.: `--starter full-scrum`) apenas como atalho opcional na inicialização — sem perfis rígidos em runtime.
   - Ampliar o catálogo opcional de playbooks de stack (ex.: Python/FastAPI, TypeScript/Node, React/Next.js, Go).
-- [ ] **Upgrade e migração controlada de `.devos/` (`devos upgrade`):**
+- [ ] **Gestão padronizada de Skills (projeto vs. global) & catálogo externo:**
+  - Permitir declarar e instalar skills curadas ou pacotes externos (`devos skills install <nome> --scope project|global`), respeitando a preferência do usuário: escopo **projeto** (`.devos/skills/`, versionado e reproduzível pelo time) ou escopo **global** (`~/.agents/skills/`), sempre sincronizados para `.agents/skills/` (e worktrees) de forma agnóstica de harness.
+  - Rastreamento opcional de upstream para skills de terceiros copiadas (`metadata.source`, `metadata.last_synced`, `local-changes.md`) com atualização preservando adaptações locais.
+- [ ] **Upgrade controlado de `.devos/` & guardrails de integridade (`devos upgrade` / `scripts/check.sh`):**
   - Comparar `.devos/agents/`, `.devos/protocols/`, `.devos/schemas/` e fluxo do tracker com a versão atual do toolkit, exibindo diff claro e aplicando migrações de contrato sem perder customizações do projeto.
+  - Script único de verificação e pre-commit do toolkit (catálogos, schemas, bash, testes isolados limpando `git rev-parse --local-env-vars`).
 - [ ] **Graduação de padrões experimentais (se validados em campo):**
-  - Incorporar como capacidades nativas do `devos` o que provar valor na operação real deste repo — em especial **roteamento por faixas de complexidade** (`--tier trivial|medium|hard|complex`), **revisão cruzada** e **higiene de contexto** (`devos reset` / reciclagem limpa de sessão).
+  - Incorporar como capacidades nativas do `devos` o que provar valor na operação real deste repo — em especial **roteamento por faixas de complexidade** (`--tier trivial|medium|hard|complex`), **revisão cruzada** e **higiene de contexto com protocolo estruturado `handover`** (passagem de bastão para sessão zerada contendo *dead ends*, SHAs, comandos literais e primeira ação) + `devos reset`.
 
 ---
 
 ### Fase 5 — Observabilidade, Orquestração Inteligente & Empacotamento (`v1.0.0` · Longo Prazo)
 *Objetivo: fechar o ciclo de melhoria contínua com dados reais de engenharia e orquestração mais inteligente.*
 
-- [ ] **Telemetria de Sprint e Retrospectiva Assistida (`devos metrics` / `devos retro`):**
-  - Consolidar automaticamente a partir do `TrackerAdapter` e do `ai-memory`: lead time por etapa, taxa de reprovação no QA, frequência de uso de `-strong` e `-fallback` por papel/modelo, e rascunho estruturado de retrospectiva (publicável via `DocsAdapter`).
+- [ ] **Telemetria, `review-evals` e Retrospectiva Acionável (`devos metrics` / `devos retro`):**
+  - Consolidar automaticamente a partir do `TrackerAdapter` e do `ai-memory`: lead time por etapa, taxa de reprovação no QA, frequência de uso de `-strong`/`-fallback` por papel/modelo e **eficácia empírica dos revisores** (cruzando achados × vereditos para podar ruído).
+  - Retrospectiva acionável que classifica cada problema da sessão em **check determinístico (linter/hook/CI)**, **regra em `CODING_STANDARDS.md`** ou **ponteiro de navegação em `AGENTS.md`** (publicável via `DocsAdapter`).
 - [ ] **Despacho consciente de dependências e conflitos de arquivo:**
   - Ler `Depende de:` e a seção `Arquivos (criar/alterar)` das sub-tasks para montar ondas de execução paralela seguras (avisando o SM/Manager antes de disparar duas tasks que tocam os mesmos arquivos).
 - [ ] **Modo de orquestração assistida contínua (`devos autopilot` — a avaliar no futuro):**
